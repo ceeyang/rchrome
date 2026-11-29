@@ -1023,6 +1023,7 @@ func runADB(args []string, verbose bool) (int, error) {
 	}
 	localPort := fs.Int("local-port", 15037, "本机监听端口（别用 5037，会跟本机 adb server 冲突）")
 	remotePort := fs.Int("remote-port", 5037, "远程 adb server 端口")
+	scrcpy := fs.Bool("scrcpy", false, "同时为 scrcpy 转发数据通道（本机 37183 → 远程 27183；远程 serve 需带 --tcp 27183），并打印可直接运行的 scrcpy 命令")
 	fs.BoolVar(&verbose, "verbose", verbose, "隧道日志输出到 stderr")
 	var adbArgs []string
 	for i, a := range args {
@@ -1062,6 +1063,15 @@ func runADB(args []string, verbose bool) (int, error) {
 	defer ln.Close()
 	go cl.Forward(ctx, ln, uint16(*remotePort), nil)
 	sock := fmt.Sprintf("tcp:127.0.0.1:%d", *localPort)
+	const scrcpyRemote, scrcpyLocal = 27183, 37183
+	if *scrcpy {
+		ln2, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", scrcpyLocal))
+		if err != nil {
+			return codeGeneric, fmt.Errorf("本机端口 %d 被占用 / local port busy: %w", scrcpyLocal, err)
+		}
+		defer ln2.Close()
+		go cl.Forward(ctx, ln2, scrcpyRemote, nil)
+	}
 
 	if len(adbArgs) > 0 {
 		adb, err := exec.LookPath("adb")
@@ -1079,7 +1089,13 @@ func runADB(args []string, verbose bool) (int, error) {
 		}
 		return codeOK, nil
 	}
-	fmt.Printf("✓ 远程 adb server 已映射到本机 %s\n\n在要用 adb 的终端里执行（之后 adb / scrcpy 等都会走远程设备）：\n   export ADB_SERVER_SOCKET=%s        # macOS / Linux\n   $env:ADB_SERVER_SOCKET='%s'       # Windows PowerShell\n或者单次：adb -H 127.0.0.1 -P %d devices\n\n注意：本机与远程的 adb 版本要一致（platform-tools），否则 adb 会试图重启服务端而失败。\nCtrl+C 结束\n", sock, sock, sock, *localPort)
+	fmt.Printf("✓ 远程 adb server 已映射到本机 %s\n\n在要用 adb 的终端里执行（之后 adb 都会走远程设备）：\n   export ADB_SERVER_SOCKET=%s        # macOS / Linux\n   $env:ADB_SERVER_SOCKET='%s'       # Windows PowerShell\n或者单次：adb -H 127.0.0.1 -P %d devices\n", sock, sock, sock, *localPort)
+	if *scrcpy {
+		fmt.Printf("\n✓ scrcpy 数据通道已映射：本机 %d → 远程 %d（远程 serve 必须带 --tcp %d）\n   ADB_SERVER_SOCKET=%s scrcpy --force-adb-forward --port %d --tunnel-port %d\n", scrcpyLocal, scrcpyRemote, scrcpyRemote, sock, scrcpyRemote, scrcpyLocal)
+	} else {
+		fmt.Printf("\nscrcpy 还需要一条数据通道：改用 rchrome adb --scrcpy，远程 serve 加 --tcp 27183\n")
+	}
+	fmt.Printf("\n注意：本机与远程的 adb 版本要一致（platform-tools），否则 adb 会试图重启服务端而失败。\nCtrl+C 结束\n")
 	<-ctx.Done()
 	fmt.Println()
 	return codeOK, nil

@@ -84,6 +84,8 @@ export ADB_SERVER_SOCKET=tcp:127.0.0.1:15037  #   之后 adb shell / install / l
 
 要直连局域网里某台开了无线调试的 Android（远程电脑只做跳板）：远程 `rchrome serve --no-chrome --tcp 5555:192.168.1.50:5555`，本机 `rchrome forward <地址> --remote-port 5555 --local-port 5555` 后 `adb connect 127.0.0.1:5555`。
 
+scrcpy 还要一条到设备的数据通道（27183）。远程 `rchrome serve --tcp 5037 --tcp 27183`，本机 `rchrome adb <地址> --scrcpy`，它会把两条都接好并打印可直接运行的命令：`ADB_SERVER_SOCKET=tcp:127.0.0.1:15037 scrcpy --force-adb-forward --port 27183 --tunnel-port 37183`。
+
 注意：本机与远程的 adb 版本（platform-tools）要一致，不然 adb 会试图杀掉并重启服务端，而它够不着远程的进程。`--tcp` 可多次，也可以和 Chrome 一起暴露（去掉 `--no-chrome`）。
 
 ## Claude 怎么认出它、怎么区分多台机器
