@@ -53,10 +53,29 @@ const usageText = `rchrome — 一条命令让本机 Claude Code 操控远程主
   查看       rchrome list                              已连接的远程主机
   远程 adb   远程 rchrome serve --no-chrome --tcp 5037 ；本机 rchrome adb <地址> [-- devices]
   其它       rchrome forward <地址> | doctor | keygen | version
+  全局参数   --verbose（打印隧道日志） --stable-key（用 ~/.rchrome/client.key.json 的持久身份，配合远程 serve --allow；同一身份同时只能一个进程在连）
+  排障       rchrome doctor <地址>  ping 远程 serve 并探测 9222 / 5037 / 27183 是否放行
 
 多台远程主机：各自 connect 一次，用 --name 区分（工具前缀），--label 写备注给 Claude 看。
 子命令后加 --help 看全部参数。  ` + repoURL + `
 `
+
+// stableKey makes every tunnel client in this process use the persistent identity
+// in ~/.rchrome/client.key.json (needed for `serve --allow`). Default is a fresh
+// key per process: the DERP relay and WireGuard both identify a peer by its node
+// key, so two processes sharing one key steal each other's session and whichever
+// handshaked last wins while the other times out.
+var stableKey bool
+
+// clientKeyPath returns the persistent client key path when --stable-key is set,
+// otherwise "" (ephemeral key).
+func clientKeyPath() string {
+	if !stableKey {
+		return ""
+	}
+	p, _ := config.ClientKeyPath()
+	return p
+}
 
 // exit codes (see SPEC §5.9)
 const (
@@ -77,6 +96,8 @@ func main() {
 		switch args[0] {
 		case "--verbose", "-v":
 			verbose = true
+		case "--stable-key":
+			stableKey = true
 		case "-h", "--help", "help":
 			fmt.Print(usageText)
 			return
@@ -613,7 +634,11 @@ func validBackend(b string) bool {
 }
 
 func mcpArgs(c *config.Connect, backend, mcpVersion string) []string {
-	return []string{
+	var pre []string
+	if stableKey {
+		pre = append(pre, "--stable-key")
+	}
+	return append(pre, []string{
 		"mcp",
 		"--backend", backend,
 		"--name", c.Name,
@@ -623,7 +648,7 @@ func mcpArgs(c *config.Connect, backend, mcpVersion string) []string {
 		"--remote-port", strconv.Itoa(c.RemotePort),
 		"--mcp-version", mcpVersion,
 		c.Addr,
-	}
+	}...)
 }
 
 func runConnect(args []string, verbose bool) (int, error) {
@@ -685,7 +710,7 @@ func runConnect(args []string, verbose bool) (int, error) {
 	ctx, cancel2 := context.WithTimeout(sctx, 40*time.Second)
 	defer cancel2()
 
-	keyPath, _ := config.ClientKeyPath()
+	keyPath := clientKeyPath()
 	cl, err := tunnel.NewClient(addr, keyPath, logf)
 	if err != nil {
 		return codeTunnel, err
@@ -888,7 +913,7 @@ func runMCP(args []string, verbose bool) (int, error) {
 	ctx, cancel := signalContext()
 	defer cancel()
 	instructions := buildInstructions(*name, *label, *desc)
-	keyPath, _ := config.ClientKeyPath()
+	keyPath := clientKeyPath()
 	cl, err := tunnel.NewClient(addr, keyPath, logf)
 	if err != nil {
 		return codeTunnel, err
@@ -995,7 +1020,7 @@ func runForward(args []string, verbose bool) (int, error) {
 	defer closeLog()
 	ctx, cancel := signalContext()
 	defer cancel()
-	keyPath, _ := config.ClientKeyPath()
+	keyPath := clientKeyPath()
 	cl, err := tunnel.NewClient(addr, keyPath, logf)
 	if err != nil {
 		return codeTunnel, err
@@ -1050,7 +1075,7 @@ func runADB(args []string, verbose bool) (int, error) {
 	defer closeLog()
 	ctx, cancel := signalContext()
 	defer cancel()
-	keyPath, _ := config.ClientKeyPath()
+	keyPath := clientKeyPath()
 	cl, err := tunnel.NewClient(addr, keyPath, logf)
 	if err != nil {
 		return codeTunnel, err
@@ -1135,7 +1160,12 @@ func runList(args []string) (int, error) {
 func runDoctor(args []string, verbose bool) (int, error) {
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	fs.BoolVar(&verbose, "verbose", verbose, "")
-	if _, err := parseInterspersed(fs, args); err != nil {
+	fs.Usage = func() {
+		fmt.Fprint(fs.Output(), "用法: rchrome doctor [tc地址...]\n检查本机环境，并 ping 已保存的远程主机；给了地址就直接 ping 该地址（判断远程 rchrome serve 是否在跑）。\n")
+		fs.PrintDefaults()
+	}
+	addrs, err := parseInterspersed(fs, args)
+	if err != nil {
 		return codeGeneric, err
 	}
 	ok := func(b bool) string {
@@ -1173,28 +1203,89 @@ func runDoctor(args []string, verbose bool) (int, error) {
 	} else {
 		fmt.Printf("%s 配置目录: %v\n", ok(false), err)
 	}
-	list, _ := config.ListConnections()
-	fmt.Printf("%s 已保存的远程主机: %d 个\n", ok(len(list) > 0), len(list))
 	logf, _, closeLog := newLogger(verbose, "")
 	defer closeLog()
-	for _, c := range list {
-		keyPath, _ := config.ClientKeyPath()
-		cl, err := tunnel.NewClient(c.Addr, keyPath, logf)
+	keyPath := clientKeyPath()
+	ping := func(name, label, addr string) bool {
+		cl, err := tunnel.NewClient(addr, keyPath, logf)
 		if err != nil {
-			fmt.Printf("  %s %s: %v\n", ok(false), c.Name, err)
-			continue
+			fmt.Printf("  %s %s: %v\n", ok(false), name, err)
+			return false
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		lat, err := cl.Ping(ctx)
 		cancel()
 		_ = cl.Close()
 		if err != nil {
-			fmt.Printf("  %s %s（%s）: 连不上 — 远程 rchrome serve 没在跑？(%v)\n", ok(false), c.Name, c.Label, err)
-		} else {
-			fmt.Printf("  %s %s（%s）: 可达，中继往返 %s\n", ok(true), c.Name, c.Label, lat.Round(time.Millisecond))
+			fmt.Printf("  %s %s（%s）: 连不上 — 远程 rchrome serve 没在跑？(%v)\n", ok(false), name, label, err)
+			return false
 		}
+		fmt.Printf("  %s %s（%s）: 可达，中继往返 %s\n", ok(true), name, label, lat.Round(time.Millisecond))
+		return true
+	}
+	if len(addrs) > 0 {
+		fmt.Printf("ping 指定地址:\n")
+		code := codeOK
+		for i, a := range addrs {
+			if !ping(fmt.Sprintf("地址%d", i+1), shortAddr(a), a) {
+				code = codeTunnel
+				continue
+			}
+			probePorts(a, keyPath, logf)
+		}
+		return code, nil
+	}
+	list, _ := config.ListConnections()
+	fmt.Printf("%s 已保存的远程主机: %d 个\n", ok(len(list) > 0), len(list))
+	for _, c := range list {
+		ping(c.Name, c.Label, c.Addr)
 	}
 	return codeOK, nil
+}
+
+// probePorts 隔着隧道试拨几个常用端口，区分「serve 没放行该端口」（拨号一直等到超时）
+// 和「放行了但远程那个服务没在跑」（serve 侧 dial 失败后立刻关连接，本机读到 EOF）。
+func probePorts(addr, keyPath string, logf tunnel.Logf) {
+	cl, err := tunnel.NewClient(addr, keyPath, logf)
+	if err != nil {
+		return
+	}
+	defer cl.Close()
+	ports := []struct {
+		port uint16
+		what string
+		flag string
+	}{
+		{defaultPort, "Chrome 调试端口", "（serve 默认放行，--no-chrome 时不放）"},
+		{5037, "adb server", "（远程要带 --tcp 5037）"},
+		{27183, "scrcpy 数据通道", "（远程要带 --tcp 27183）"},
+	}
+	for _, p := range ports {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		conn, err := cl.Dial(ctx, p.port)
+		cancel()
+		if err != nil {
+			fmt.Printf("    ✗ %d %s: 拨不通，serve 没放行这个端口 %s\n", p.port, p.what, p.flag)
+			continue
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		var b [1]byte
+		_, rerr := conn.Read(b[:])
+		_ = conn.Close()
+		if rerr == io.EOF {
+			fmt.Printf("    ✗ %d %s: serve 放行了，但远程这个服务没在跑（adb 的话在远程先 adb start-server）\n", p.port, p.what)
+		} else {
+			fmt.Printf("    ✓ %d %s: 通\n", p.port, p.what)
+		}
+	}
+}
+
+// shortAddr 把长地址缩成「前 12 位…」，避免整条地址（它就是凭据）落进日志或截图。
+func shortAddr(a string) string {
+	if len(a) <= 16 {
+		return a
+	}
+	return a[:12] + "…"
 }
 
 func runKeygen(args []string) (int, error) {
@@ -1210,6 +1301,6 @@ func runKeygen(args []string) (int, error) {
 	if err != nil {
 		return codeGeneric, err
 	}
-	fmt.Printf("本机身份（给远程 serve --allow 用）:\n%s\n", k.Public().String())
+	fmt.Printf("本机身份（给远程 serve --allow 用）:\n%s\n\n远程 serve --allow 了这把身份后，本机的 connect / adb / forward 要加全局参数 --stable-key 才会用它，\n例如 rchrome --stable-key adb <地址>。同一把身份同一时刻只能有一个进程在连（中继按身份认人）。\n", k.Public().String())
 	return codeOK, nil
 }

@@ -227,9 +227,23 @@ Claude Code 实际调用的命令，用户一般不直接敲。
 
 列出 `~/.rchrome/connections/*.json`：名称（工具前缀）、备注、后端、系统、浏览器、地址前 16 位。`--json` 机器可读。
 
+### 4.3.1 `rchrome doctor [tc地址...]`
+
+不带地址：检查本机 Chrome / safaridriver / Node / Claude CLI / 配置目录，并 ping 所有已保存连接。带地址：ping 该地址（判断远程 serve 是否在跑，退出码 3 表示连不上），然后隔着隧道探测 9222 / 5037 / 27183 三个端口，每个端口三种结论：
+
+| 结论 | 判定方式 | 含义 |
+|---|---|---|
+| 拨不通 | `DialTCPPort` 到 8 秒超时 | serve 没放行这个端口（缺 `--tcp N`，或 `--no-chrome` 时的 9222） |
+| 放行了但远程服务没在跑 | 拨通后 2 秒内读到 EOF（serve 侧 dial 本地失败立刻关连接） | 远程 adb server 没起 / scrcpy 没运行（27183 在 scrcpy 未运行时本就如此） |
+| 通 | 拨通且 2 秒内没有 EOF | 正常 |
+
+输出里的地址只显示前 12 位，地址本身是凭据。
+
 ### 4.3.2 `rchrome keygen`
 
-生成（或读取）`~/.rchrome/client.key.json`，打印本机 `nodekey:…`。`connect` / `mcp` / `forward` 自动使用这把身份，所以远程 `serve --allow <nodekey>` 后只有这台机器能连。
+生成（或读取）`~/.rchrome/client.key.json`，打印本机 `nodekey:…`。客户端**默认每个进程一把随机身份**；加全局参数 `--stable-key`（`rchrome --stable-key connect|adb|forward …`，`connect` 注册的 mcp 命令会跟着带上）才用这把持久身份，远程 `serve --allow <nodekey>` 后只有带它的进程能连。
+
+> 为什么默认随机：DERP 中继和 WireGuard 都按 node key 认 peer。两个进程共用一把 key 连同一个 serve 时，中继只把回包交给最后注册的那个，另一个的握手永远不完成（拨号 12 秒超时、adb 报 Connection reset by peer），而且两边会反复互抢。v0.3.3 之前所有客户端共用持久 key，本机同时跑 `rchrome adb` 和 Claude Code 的 `rchrome mcp`（甚至多个 Claude 会话各一个 mcp 进程）就会复现。因此持久身份同一时刻只允许一个进程使用。
 
 ### 4.4 `rchrome forward <addr>`
 

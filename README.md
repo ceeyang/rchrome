@@ -121,6 +121,8 @@ rchrome list                                   已连接的远程主机
 rchrome forward   [tc地址] [--local-port 9222]  纯端口转发，给 Playwright 脚本 connectOverCDP 用
 rchrome doctor                                 检查 Chrome / Node / claude CLI / 各远程是否可达
 rchrome keygen                                 打印本机身份，给远程 serve --allow 用
+rchrome doctor [地址]                          检查本机环境；给地址时 ping 远程 serve 并探测 9222 / 5037 / 27183 端口是否放行
+rchrome --stable-key <子命令> …               用 ~/.rchrome/client.key.json 的持久身份连（配合远程 serve --allow）
 ```
 
 ## 原理
@@ -139,7 +141,9 @@ rchrome serve ── tailcat Server ══ WireGuard 隧道（打洞，失败走
 
 ## 安全
 
-- 地址串就是密钥，拿到的人可以完全操作远程浏览器。不要贴到公开群组。要更保险：本机 `rchrome keygen`，远程 `rchrome serve --allow nodekey:…`。
+- 地址串就是密钥，拿到的人可以完全操作远程浏览器。不要贴到公开群组。要更保险：本机 `rchrome keygen`，远程 `rchrome serve --allow nodekey:…`。本机连的时候要带全局参数 `--stable-key`（如 `rchrome --stable-key adb <地址>`）。
+- 默认每个 rchrome 进程用一把随机身份：中继和 WireGuard 都按身份认人，两个进程共用一把 key 会互相抢会话（表现为一个通、另一个 12 秒超时「Connection reset」）。所以同一把 `--stable-key` 身份同时只能有一个进程在连。
+- 连不上先跑 `rchrome doctor <地址>`：它会说明是远程 serve 没在跑、端口没加 `--tcp`、还是端口放行了但远程那个服务（如 adb server）没起。
 - 调试端口只监听远程机的 127.0.0.1，不暴露到局域网；只有隧道对端能到达。
 - `serve` 启动的 Chrome 使用独立 profile（`~/.rchrome/profile`），不碰日常 Chrome 的登录态；但你在这个 profile 里登录的网站，隧道对端能操作。
 - 打洞失败时走 Tailscale 公共 DERP 中继，端到端 WireGuard 加密，中继只见密文。
