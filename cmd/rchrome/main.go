@@ -790,7 +790,11 @@ func runConnect(args []string, verbose bool) (int, error) {
 		for _, m := range manual {
 			fmt.Printf("\n把下面这段加进你的 MCP 客户端配置（Claude Code: ~/.claude.json；Cursor / Codex 同理）：\n%s\n", m)
 		}
-		fmt.Printf("本机身份 %s   （远程可用 rchrome serve --allow <此值> 只放行这台机器）\n", cl.PublicKey())
+		if stableKey {
+			fmt.Printf("本机身份 %s   （持久；远程可用 rchrome serve --allow <此值> 只放行这台机器）\n", cl.PublicKey())
+		} else {
+			fmt.Printf("本机身份：本次随机。要让远程 serve --allow 只放行这台机器：rchrome keygen 拿持久身份，再用 rchrome --stable-key connect 重新注册\n")
+		}
 		fmt.Printf("\n新开一个 Claude Code 会话，对它说「用 %s 打开 example.com 并截图」试试。\n", *label)
 	}
 	if registerErr != nil {
