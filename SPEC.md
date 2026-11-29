@@ -165,6 +165,8 @@ $ rchrome connect tcomFwWCCcjS5nKNqAod034nWoJZW0LZqDhhC8U_dKdnDRYQ8uNGFpGQEu
 | `--headless` | false | 以 `--headless=new` 启动 Chrome |
 | `--key new` | 使用持久密钥 | 本次用一次性密钥（地址一次性） |
 | `--safari` | false | macOS 专用。不启动 Chrome；每个隧道连接拉起一个 `/usr/bin/safaridriver --mcp` 进程并桥接其 stdio。与 `--port` / `--profile` / `--chrome` / `--headless` 互斥 |
+| `--tcp <spec>` | 无 | 额外暴露 TCP 端口，可多次：`5037` 表示远程 127.0.0.1:5037；`5555:192.168.1.50:5555` 表示隧道端口 5555 → 远程局域网某主机。9222 / 4445 保留。处理函数就是拨目标再双向拷贝 |
+| `--no-chrome` | false | 只暴露 `--tcp` 端口，不启动也不检查 Chrome |
 | `--attach` | false | **不新开 profile**，接管这台机器上正在运行、已登录的 Chrome（见 §4.1.1）。`--profile` 此时表示要接管的 user-data-dir（默认按 Chrome → Edge → Chromium → Brave 的标准目录找）。与 `--safari` 互斥 |
 
 行为：
@@ -214,6 +216,12 @@ Claude Code 实际调用的命令，用户一般不直接敲。
 3. **stdin / stdout 原样透传给子进程**，rchrome 自己的任何输出只能写 stderr 或日志文件，否则会污染 MCP 的 JSON-RPC 流。唯一例外是 §5.5.1 的握手改写。
 4. `--backend safari`：没有子进程。拨远端 4445，把自己的 stdin/stdout 与隧道连接双向拷贝；同样做 §5.5.1 的握手改写。
 5. 子进程退出（或 Safari 隧道连接断开）→ 关监听、关 Client → 以子进程的退出码退出。收到 SIGINT / SIGTERM → 转发给子进程，等待最多 5 秒后强杀。
+
+### 4.2.1 `rchrome adb [addr] [--local-port 15037] [--remote-port 5037] [-- adb 参数]`
+
+远程 adb 的快捷方式。前提：远程 `serve --no-chrome --tcp 5037`（或任意 serve 加 `--tcp 5037`），远程 adb server 在跑。本机监听 127.0.0.1:15037 转发到远程 5037；默认不用 5037 是为了不跟本机 adb server 冲突。带 `-- <args>` 时执行一次 `adb -H 127.0.0.1 -P 15037 <args>` 后退出；不带时常驻并打印 `ADB_SERVER_SOCKET=tcp:127.0.0.1:15037` 的设置方法。隧道层 `tunnel.ServerOptions.Handlers` 支持多端口（`ServedTCPPorts` 按实际端口集合生成）。
+
+已知限制：本机与远程 adb 版本需一致（adb 客户端发现服务端版本不同会 kill 并重启服务端，跨机器做不到）；scrcpy 需另转发其隧道端口（27183）或用 `--tunnel-host`。
 
 ### 4.3.1 `rchrome list`
 

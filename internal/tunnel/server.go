@@ -19,10 +19,13 @@ type Logf func(format string, args ...any)
 type ServerOptions struct {
 	KeyPath   string // persistent identity; ignored when Ephemeral
 	Ephemeral bool   // one-shot address, key discarded on exit
-	Port      uint16 // the only port clients may connect to
+	Port      uint16 // single-port shorthand: served by Handler
 	Allow     []string
 	Handler   func(conn net.Conn, peer string)
-	Logf      Logf
+	// Handlers maps additional tunnel ports to handlers. Port/Handler, if set,
+	// are merged in. Any port not present is filtered (no RST, client times out).
+	Handlers map[uint16]func(conn net.Conn, peer string)
+	Logf     Logf
 }
 
 // Server is a running tailcat server exposing exactly one port.
@@ -35,8 +38,21 @@ type Server struct {
 
 // StartServer brings up the tunnel server and returns its tc… address.
 func StartServer(ctx context.Context, o ServerOptions) (*Server, error) {
-	if o.Handler == nil {
-		return nil, errors.New("tunnel: Handler is required")
+	handlers := map[uint16]func(net.Conn, string){}
+	for p, h := range o.Handlers {
+		if h != nil {
+			handlers[p] = h
+		}
+	}
+	if o.Handler != nil && o.Port != 0 {
+		handlers[o.Port] = o.Handler
+	}
+	if len(handlers) == 0 {
+		return nil, errors.New("tunnel: at least one port handler is required")
+	}
+	var ranges []filter.PortRange
+	for p := range handlers {
+		ranges = append(ranges, filter.PortRange{First: p, Last: p})
 	}
 	logf := o.Logf
 	if logf == nil {
@@ -92,7 +108,7 @@ func StartServer(ctx context.Context, o ServerOptions) (*Server, error) {
 		PresharedKey:   psk,
 		Region:         reg,
 		Logf:           func(f string, a ...any) { logf(f, a...) },
-		ServedTCPPorts: []filter.PortRange{{First: o.Port, Last: o.Port}},
+		ServedTCPPorts: ranges,
 	}
 	if len(o.Allow) > 0 {
 		var ks tailcat.KeySet
@@ -112,7 +128,8 @@ func StartServer(ctx context.Context, o ServerOptions) (*Server, error) {
 		s.AllowClient = ks.Contains
 	}
 	s.OnTCP = func(port uint16) func(net.Conn) {
-		if port != o.Port {
+		h, ok := handlers[port]
+		if !ok {
 			return nil
 		}
 		return func(c net.Conn) {
@@ -120,7 +137,7 @@ func StartServer(ctx context.Context, o ServerOptions) (*Server, error) {
 			if k, ok := s.PeerKey(c.RemoteAddr()); ok {
 				peer = k.String()
 			}
-			o.Handler(c, peer)
+			h(c, peer)
 		}
 	}
 	if err := s.StartContext(ctx); err != nil {

@@ -68,6 +68,24 @@ $ rchrome connect tcpGFwWCCw3PY83iIXXiEknBhGp-8nonNJz… --name win-office --lab
 
 **注意**：这时隧道对端能以你当前登录的身份操作所有网站。请用 `--allow` 锁定本机身份，用完就关。
 
+## 远程 adb：本机识别插在对方电脑上的 Android
+
+adb 本身就是客户端 / 服务端结构：`adb` 命令只是在跟 127.0.0.1:5037 上的 adb server 说话，手机插在哪台电脑，server 就在哪台。把远程的 5037 搬过来，本机 adb 就能直接看到对方的设备：
+
+```bash
+# 远程（手机插在这台上；adb 已装、adb start-server 已跑）
+rchrome serve --no-chrome --tcp 5037
+
+# 本机
+rchrome adb <tc地址> -- devices              # 单次
+rchrome adb <tc地址>                         # 常驻，然后在别的终端：
+export ADB_SERVER_SOCKET=tcp:127.0.0.1:15037  #   之后 adb shell / install / logcat / scrcpy 都走远程设备
+```
+
+要直连局域网里某台开了无线调试的 Android（远程电脑只做跳板）：远程 `rchrome serve --no-chrome --tcp 5555:192.168.1.50:5555`，本机 `rchrome forward <地址> --remote-port 5555 --local-port 5555` 后 `adb connect 127.0.0.1:5555`。
+
+注意：本机与远程的 adb 版本（platform-tools）要一致，不然 adb 会试图杀掉并重启服务端，而它够不着远程的进程。`--tcp` 可多次，也可以和 Chrome 一起暴露（去掉 `--no-chrome`）。
+
 ## Claude 怎么认出它、怎么区分多台机器
 
 - `--name` 是 MCP 名称，也是工具前缀：`win-office__take_screenshot`、`mac-home__navigate_page`。
@@ -94,7 +112,8 @@ rchrome connect tc… --backend safari        # 本机
 ## 子命令
 
 ```
-rchrome serve     [--attach] [--port 9222] [--headless] [--no-launch] [--keep-chrome] [--allow nodekey:…] [--safari] [--key new]
+rchrome serve     [--attach] [--tcp 5037] [--no-chrome] [--port 9222] [--headless] [--no-launch] [--keep-chrome] [--allow nodekey:…] [--safari] [--key new]
+rchrome adb       [tc地址] [--local-port 15037] [-- adb参数]  把远程 adb server 映射到本机
 rchrome connect   <tc地址> [--name N] [--label 备注] [--backend devtools|playwright|both|safari] [--scope user|project|local] [--no-register]
 rchrome list                                   已连接的远程主机
 rchrome forward   [tc地址] [--local-port 9222]  纯端口转发，给 Playwright 脚本 connectOverCDP 用

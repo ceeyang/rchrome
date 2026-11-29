@@ -51,6 +51,7 @@ const usageText = `rchrome — 一条命令让本机 Claude Code 操控远程主
   远程主机   rchrome serve [--safari]                 启动 Chrome 并打出地址（tc…）
   本机       rchrome connect <地址> [--name N --label 备注]   连通并注册到 Claude Code
   查看       rchrome list                              已连接的远程主机
+  远程 adb   远程 rchrome serve --no-chrome --tcp 5037 ；本机 rchrome adb <地址> [-- devices]
   其它       rchrome forward <地址> | doctor | keygen | version
 
 多台远程主机：各自 connect 一次，用 --name 区分（工具前缀），--label 写备注给 Claude 看。
@@ -106,6 +107,8 @@ func main() {
 		code, err = runMCP(rest, verbose)
 	case "forward":
 		code, err = runForward(rest, verbose)
+	case "adb":
+		code, err = runADB(rest, verbose)
 	case "list", "ls":
 		code, err = runList(rest)
 	case "doctor":
@@ -243,6 +246,9 @@ func runServe(args []string, verbose bool) (int, error) {
 	headless := fs.Bool("headless", false, "以 --headless=new 启动 Chrome")
 	keyMode := fs.String("key", "", "'new' = 本次用一次性密钥（地址一次性）；默认用持久密钥，地址固定")
 	safari := fs.Bool("safari", false, "macOS：不启动 Chrome，改为通过隧道暴露 safaridriver --mcp（Safari 27+）")
+	var tcp multiFlag
+	fs.Var(&tcp, "tcp", "额外暴露一个 TCP 端口，可多次。形式 <端口> 或 <隧道端口>:<主机>:<目标端口>，如 --tcp 5037（本机 adb server）、--tcp 5555:192.168.1.50:5555（局域网里某台 Android 的无线调试）")
+	noChrome := fs.Bool("no-chrome", false, "只暴露 --tcp 端口，不碰 Chrome")
 	attach := fs.Bool("attach", false, "不新开 profile：接管这台机器上正在运行、已登录的 Chrome（需先在它的 chrome://inspect/#remote-debugging 勾选 Allow remote debugging，Chrome 144+）；--profile 可指定 user-data-dir")
 	jsonOut := fs.Bool("json", false, "机器可读输出")
 	var allow multiFlag
@@ -267,6 +273,22 @@ func runServe(args []string, verbose bool) (int, error) {
 	if *attach && *safari {
 		return codeGeneric, errors.New("--attach 和 --safari 不能同时用 / mutually exclusive")
 	}
+	extra := map[uint16]func(net.Conn, string){}
+	var extraDesc []string
+	for _, spec := range tcp {
+		tp, target, err := parseTCPSpec(spec)
+		if err != nil {
+			return codeGeneric, err
+		}
+		if tp == uint16(defaultPort) || tp == safariPort {
+			return codeGeneric, fmt.Errorf("--tcp %s：%d 是 rchrome 保留端口 / reserved port", spec, tp)
+		}
+		extra[tp] = tcpHandler(target, logf)
+		extraDesc = append(extraDesc, fmt.Sprintf("%d → %s", tp, target))
+	}
+	if *noChrome && len(extra) == 0 {
+		return codeGeneric, errors.New("--no-chrome 需要至少一个 --tcp / --no-chrome needs --tcp")
+	}
 	if *attach {
 		a, err := chrome.FindAttach(*profile)
 		if err != nil {
@@ -276,6 +298,8 @@ func runServe(args []string, verbose bool) (int, error) {
 		h := chrome.AttachHandler(a.UserDataDir, logf)
 		handler = func(c net.Conn, peer string) { h(c) }
 		logf("attach: %s port %d ws %s", a.UserDataDir, a.Port, a.WSPath)
+	} else if *noChrome {
+		browserDesc = "（未暴露浏览器）"
 	} else if *safari {
 		if runtime.GOOS != "darwin" {
 			return codeSafari, errors.New("--safari 只支持 macOS / --safari is macOS only")
@@ -362,17 +386,28 @@ func runServe(args []string, verbose bool) (int, error) {
 	if err != nil {
 		return codeGeneric, err
 	}
-	srv, err := tunnel.StartServer(ctx, tunnel.ServerOptions{
+	opts := tunnel.ServerOptions{
 		KeyPath:   keyPath,
 		Ephemeral: *keyMode == "new",
-		Port:      tunnelPort,
 		Allow:     allow,
 		Logf:      logf,
-		Handler: func(c net.Conn, peer string) {
+		Handlers:  map[uint16]func(net.Conn, string){},
+	}
+	if !*noChrome {
+		opts.Port = tunnelPort
+		opts.Handler = func(c net.Conn, peer string) {
 			announce(peer)
 			handler(c, peer)
-		},
-	})
+		}
+	}
+	for p, h := range extra {
+		h := h
+		opts.Handlers[p] = func(c net.Conn, peer string) {
+			announce(peer)
+			h(c, peer)
+		}
+	}
+	srv, err := tunnel.StartServer(ctx, opts)
 	if err != nil {
 		return codeTunnel, err
 	}
@@ -382,17 +417,41 @@ func runServe(args []string, verbose bool) (int, error) {
 	if *safari {
 		connectCmd += " --backend safari"
 	}
+	var tcpPorts []int
+	for p := range extra {
+		tcpPorts = append(tcpPorts, int(p))
+	}
+	if *noChrome {
+		connectCmd = ""
+		if _, ok := extra[5037]; ok {
+			connectCmd = "rchrome adb " + srv.Addr
+		}
+		if connectCmd == "" {
+			for p := range extra {
+				connectCmd = fmt.Sprintf("rchrome forward %s --remote-port %d --local-port %d", srv.Addr, p, p)
+				break
+			}
+		}
+	}
 	if *jsonOut {
 		out := map[string]any{
-			"addr": srv.Addr, "port": tunnelPort, "browser": browserDesc, "os": runtime.GOOS,
-			"safari": *safari, "attach": *attach, "relay": srv.RegionName, "persistent": *keyMode != "new", "connect": connectCmd,
+			"addr": srv.Addr, "os": runtime.GOOS, "relay": srv.RegionName, "persistent": *keyMode != "new",
+			"connect": connectCmd, "tcp_ports": tcpPorts,
 		}
-		if !*safari && !*attach {
-			out["chrome_port"] = chromePort
+		if !*noChrome {
+			out["port"] = tunnelPort
+			out["browser"] = browserDesc
+			out["safari"] = *safari
+			out["attach"] = *attach
+			if !*safari && !*attach {
+				out["chrome_port"] = chromePort
+			}
 		}
 		_ = json.NewEncoder(os.Stdout).Encode(out)
 	} else {
-		if *safari {
+		if *noChrome {
+			fmt.Printf("🐈 隧道已就绪   中继 %s\n", srv.RegionName)
+		} else if *safari {
 			fmt.Printf("🐈 safaridriver 已就绪   %s\n   请确认 Safari → 开发 → 已勾选「允许远程自动化和外部代理」\n", browserDesc)
 		} else if *attach {
 			fmt.Printf("🐈 已接管正在运行的 %s   中继 %s\n   注意：隧道对端能以你当前登录的身份操作这个浏览器\n", browserDesc, srv.RegionName)
@@ -403,6 +462,9 @@ func runServe(args []string, verbose bool) (int, error) {
 			fmt.Printf("🐈 地址（一次性，退出后失效）\n   %s\n\n", srv.Addr)
 		} else {
 			fmt.Printf("🐈 地址（持久，重启不变）\n   %s\n\n", srv.Addr)
+		}
+		for _, d := range extraDesc {
+			fmt.Printf("🐈 额外端口   %s\n", d)
 		}
 		fmt.Printf("在本机运行：\n   %s\n\nCtrl+C 结束", connectCmd)
 		if *attach {
@@ -429,6 +491,41 @@ func bringToFront(pid int, logf tunnel.Logf) {
 	script := fmt.Sprintf(`tell application "System Events" to set frontmost of (first process whose unix id is %d) to true`, pid)
 	if out, err := exec.Command("osascript", "-e", script).CombinedOutput(); err != nil {
 		logf("bringToFront: %v %s", err, strings.TrimSpace(string(out)))
+	}
+}
+
+// parseTCPSpec accepts "5037" (→ 127.0.0.1:5037) or "5555:192.168.1.50:5555".
+func parseTCPSpec(spec string) (uint16, string, error) {
+	parts := strings.Split(spec, ":")
+	switch len(parts) {
+	case 1:
+		p, err := strconv.Atoi(parts[0])
+		if err != nil || p <= 0 || p > 65535 {
+			return 0, "", fmt.Errorf("--tcp %q 不是合法端口 / bad port", spec)
+		}
+		return uint16(p), fmt.Sprintf("127.0.0.1:%d", p), nil
+	case 3:
+		p, err := strconv.Atoi(parts[0])
+		if err != nil || p <= 0 || p > 65535 {
+			return 0, "", fmt.Errorf("--tcp %q 隧道端口不合法 / bad tunnel port", spec)
+		}
+		if _, err := strconv.Atoi(parts[2]); err != nil || parts[1] == "" {
+			return 0, "", fmt.Errorf("--tcp %q 目标不合法，应为 端口:主机:端口 / bad target", spec)
+		}
+		return uint16(p), net.JoinHostPort(parts[1], parts[2]), nil
+	}
+	return 0, "", fmt.Errorf("--tcp %q 格式应为 <端口> 或 <隧道端口>:<主机>:<目标端口>", spec)
+}
+
+func tcpHandler(target string, logf tunnel.Logf) func(net.Conn, string) {
+	return func(c net.Conn, peer string) {
+		up, err := net.DialTimeout("tcp", target, 5*time.Second)
+		if err != nil {
+			logf("tcp: dial %s failed: %v", target, err)
+			_ = c.Close()
+			return
+		}
+		tunnel.Pipe(c, up)
 	}
 }
 
@@ -911,6 +1008,78 @@ func runForward(args []string, verbose bool) (int, error) {
 	defer ln.Close()
 	go cl.Forward(ctx, ln, uint16(*remotePort), func(c net.Conn, derr error) { write503(c, derr) })
 	fmt.Printf("✓ 本机 %s  →  远程 %d   （Playwright: connectOverCDP('http://127.0.0.1:%d')）\nCtrl+C 结束\n", ln.Addr(), *remotePort, *localPort)
+	<-ctx.Done()
+	fmt.Println()
+	return codeOK, nil
+}
+
+// ---------------------------------------------------------------- adb
+
+func runADB(args []string, verbose bool) (int, error) {
+	fs := flag.NewFlagSet("adb", flag.ContinueOnError)
+	fs.Usage = func() {
+		fmt.Fprint(fs.Output(), "用法: rchrome adb [tc地址] [flags] [-- adb参数...]\n把远程机器的 adb server（5037）映射到本机。远程先运行 rchrome serve --no-chrome --tcp 5037（手机插在远程机器上）。\n不带 adb 参数时常驻前台并打印要设置的环境变量；带 -- devices 之类参数时执行一次后退出。\n\n")
+		fs.PrintDefaults()
+	}
+	localPort := fs.Int("local-port", 15037, "本机监听端口（别用 5037，会跟本机 adb server 冲突）")
+	remotePort := fs.Int("remote-port", 5037, "远程 adb server 端口")
+	fs.BoolVar(&verbose, "verbose", verbose, "隧道日志输出到 stderr")
+	var adbArgs []string
+	for i, a := range args {
+		if a == "--" {
+			adbArgs = args[i+1:]
+			args = args[:i]
+			break
+		}
+	}
+	pos, err := parseInterspersed(fs, args)
+	if err != nil {
+		return codeGeneric, err
+	}
+	addr := ""
+	if len(pos) > 0 {
+		addr = strings.TrimSpace(pos[0])
+	} else if saved, err := config.LoadConnect(); err == nil {
+		addr = saved.Addr
+	}
+	if addr == "" {
+		return codeGeneric, config.ErrNoConnect
+	}
+	logf, _, closeLog := newLogger(verbose, logPath("adb"))
+	defer closeLog()
+	ctx, cancel := signalContext()
+	defer cancel()
+	keyPath, _ := config.ClientKeyPath()
+	cl, err := tunnel.NewClient(addr, keyPath, logf)
+	if err != nil {
+		return codeTunnel, err
+	}
+	defer cl.Close()
+	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", *localPort))
+	if err != nil {
+		return codeGeneric, fmt.Errorf("本机端口 %d 被占用 / local port busy: %w", *localPort, err)
+	}
+	defer ln.Close()
+	go cl.Forward(ctx, ln, uint16(*remotePort), nil)
+	sock := fmt.Sprintf("tcp:127.0.0.1:%d", *localPort)
+
+	if len(adbArgs) > 0 {
+		adb, err := exec.LookPath("adb")
+		if err != nil {
+			return codeGeneric, errors.New("本机找不到 adb，请安装 platform-tools / adb not found in PATH")
+		}
+		cmd := exec.CommandContext(ctx, adb, append([]string{"-H", "127.0.0.1", "-P", strconv.Itoa(*localPort)}, adbArgs...)...)
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+		if err := cmd.Run(); err != nil {
+			var ee *exec.ExitError
+			if errors.As(err, &ee) {
+				return ee.ExitCode(), nil
+			}
+			return codeGeneric, err
+		}
+		return codeOK, nil
+	}
+	fmt.Printf("✓ 远程 adb server 已映射到本机 %s\n\n在要用 adb 的终端里执行（之后 adb / scrcpy 等都会走远程设备）：\n   export ADB_SERVER_SOCKET=%s        # macOS / Linux\n   $env:ADB_SERVER_SOCKET='%s'       # Windows PowerShell\n或者单次：adb -H 127.0.0.1 -P %d devices\n\n注意：本机与远程的 adb 版本要一致（platform-tools），否则 adb 会试图重启服务端而失败。\nCtrl+C 结束\n", sock, sock, sock, *localPort)
 	<-ctx.Done()
 	fmt.Println()
 	return codeOK, nil
