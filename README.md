@@ -70,23 +70,24 @@ $ rchrome connect tcpGFwWCCw3PY83iIXXiEknBhGp-8nonNJz… --name win-office --lab
 
 ## 远程 adb：本机识别插在对方电脑上的 Android
 
-adb 本身就是客户端 / 服务端结构：`adb` 命令只是在跟 127.0.0.1:5037 上的 adb server 说话，手机插在哪台电脑，server 就在哪台。把远程的 5037 搬过来，本机 adb 就能直接看到对方的设备：
-
 ```bash
-# 远程（手机插在这台上；adb 已装、adb start-server 已跑）
-rchrome serve --no-chrome --tcp 5037
-
+# 远程（手机插在这台上，已开 USB 调试并授权过这台电脑；adb 已装）
+rchrome serve --adb                 # 和浏览器一起暴露；只要手机就加 --no-chrome
 # 本机
-rchrome adb <tc地址> -- devices              # 单次
-rchrome adb <tc地址>                         # 常驻，然后在别的终端：
-export ADB_SERVER_SOCKET=tcp:127.0.0.1:15037  #   之后 adb shell / install / logcat / scrcpy 都走远程设备
+rchrome adb <tc地址>                 # 常驻：手机接进本机自己的 adb server，然后在任意终端：
+adb devices                          #   127.0.0.1:15555  device
+adb -s 127.0.0.1:15555 shell
+scrcpy -s 127.0.0.1:15555
+rchrome adb <tc地址> -- shell getprop ro.product.model   # 单次
 ```
 
+**设备模式（远程 `--adb`）怎么工作**：远程 serve 对每台 USB 手机执行一次 `adb tcpip 5555`（重启前一直有效），再 `adb forward tcp:15555 tcp:5555` 把手机自己的 adbd 经 USB 映射出来并放进隧道；本机 `rchrome adb` 查到这些端口后由**本机**的 adb server `adb connect 127.0.0.1:15555`。隧道里只有一条常驻连接，一条 adb 命令只付 1 次往返；本机和远程的 adb 版本不用一致；scrcpy 直接 `-s` 用，不需要额外通道。手机第一次会弹「允许 USB 调试」（这是本机的 adb 密钥第一次出现），勾选「总是允许」。多台手机依次用 15555、15556…，最多 5 台，热插拔每 10 秒扫一次。
+
+注意 `adb tcpip` 会让手机的 adbd 同时监听它自己 Wi-Fi 上的 5555，手机在不可信网络时请注意；重启手机即恢复仅 USB。
+
+**服务端模式（远程只有 `--tcp 5037`）**：把远程 adb server 搬到本机 15037，`export ADB_SERVER_SOCKET=tcp:127.0.0.1:15037` 后 adb 都走远程。一条 `adb shell` 要开 3 条连接、约 6 次隧道往返，所以慢；`rchrome adb` 会预拨 3 条空闲连接（`--prewarm`）省掉握手那一半。本机与远程 adb 版本要一致。scrcpy 还要一条数据通道：远程 `--tcp 27183`，本机 `rchrome adb --scrcpy`，按它打印的 `scrcpy --force-adb-forward …` 运行。`rchrome adb` 默认 `--mode auto`：远程暴露了手机就走设备模式，否则退回服务端模式。
+
 要直连局域网里某台开了无线调试的 Android（远程电脑只做跳板）：远程 `rchrome serve --no-chrome --tcp 5555:192.168.1.50:5555`，本机 `rchrome forward <地址> --remote-port 5555 --local-port 5555` 后 `adb connect 127.0.0.1:5555`。
-
-scrcpy 还要一条到设备的数据通道（27183）。远程 `rchrome serve --tcp 5037 --tcp 27183`，本机 `rchrome adb <地址> --scrcpy`，它会把两条都接好并打印可直接运行的命令：`ADB_SERVER_SOCKET=tcp:127.0.0.1:15037 scrcpy --force-adb-forward --port 27183 --tunnel-port 37183`。
-
-注意：本机与远程的 adb 版本（platform-tools）要一致，不然 adb 会试图杀掉并重启服务端，而它够不着远程的进程。`--tcp` 可多次，也可以和 Chrome 一起暴露（去掉 `--no-chrome`）。
 
 ## Claude 怎么认出它、怎么区分多台机器
 
@@ -114,8 +115,8 @@ rchrome connect tc… --backend safari        # 本机
 ## 子命令
 
 ```
-rchrome serve     [--attach] [--tcp 5037] [--no-chrome] [--port 9222] [--headless] [--no-launch] [--keep-chrome] [--allow nodekey:…] [--safari] [--key new]
-rchrome adb       [tc地址] [--local-port 15037] [-- adb参数]  把远程 adb server 映射到本机
+rchrome serve     [--attach] [--adb] [--tcp 5037] [--no-chrome] [--port 9222] [--headless] [--no-launch] [--keep-chrome] [--allow nodekey:…] [--safari] [--key new]
+rchrome adb       [tc地址] [--mode auto|device|server] [-- adb参数]  本机 adb 识别远程手机（远程 serve --adb 最快）
 rchrome connect   <tc地址> [--name N] [--label 备注] [--backend devtools|playwright|both|safari] [--scope user|project|local] [--no-register]
 rchrome list                                   已连接的远程主机
 rchrome forward   [tc地址] [--local-port 9222]  纯端口转发，给 Playwright 脚本 connectOverCDP 用

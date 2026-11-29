@@ -22,6 +22,7 @@ type Client struct {
 	key      key.NodePrivate
 	logf     Logf
 	failures int
+	pools    map[uint16]*prewarmPool
 }
 
 // NewClient prepares a client for addr. keyPath, if non-empty, loads or creates
@@ -99,6 +100,37 @@ func (c *Client) Ping(ctx context.Context) (time.Duration, error) {
 // Close tears the client down.
 func (c *Client) Close() error { return c.inner().Close() }
 
+// Prewarm keeps n pre-dialed connections to remotePort ready so Forward can
+// hand one out without paying the tunnel's TCP handshake round trip. Only use
+// it for ports whose service never speaks first (adb, adbd, HTTP).
+func (c *Client) Prewarm(ctx context.Context, remotePort uint16, n int) {
+	if n <= 0 {
+		return
+	}
+	pool := newPrewarmPool(ctx, func(ctx context.Context) (net.Conn, error) { return c.Dial(ctx, remotePort) }, n, c.logf)
+	c.mu.Lock()
+	if c.pools == nil {
+		c.pools = map[uint16]*prewarmPool{}
+	}
+	c.pools[remotePort] = pool
+	c.mu.Unlock()
+}
+
+// dialForward takes a pre-dialed conn when one is ready, else dials.
+func (c *Client) dialForward(ctx context.Context, remotePort uint16) (net.Conn, error) {
+	c.mu.Lock()
+	pool := c.pools[remotePort]
+	c.mu.Unlock()
+	if pool != nil {
+		if conn := pool.take(); conn != nil {
+			return conn, nil
+		}
+	}
+	dctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	return c.Dial(dctx, remotePort)
+}
+
 // Forward accepts on ln and relays every connection to remotePort. When the
 // remote dial fails, onDialError (if set) takes ownership of the local conn so
 // it can answer with a readable error instead of a bare reset.
@@ -109,9 +141,7 @@ func (c *Client) Forward(ctx context.Context, ln net.Listener, remotePort uint16
 			return
 		}
 		go func() {
-			dctx, cancel := context.WithTimeout(ctx, 12*time.Second)
-			remote, err := c.Dial(dctx, remotePort)
-			cancel()
+			remote, err := c.dialForward(ctx, remotePort)
 			if err != nil {
 				if onDialError != nil {
 					onDialError(conn, err)

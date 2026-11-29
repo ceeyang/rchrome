@@ -217,11 +217,19 @@ Claude Code 实际调用的命令，用户一般不直接敲。
 4. `--backend safari`：没有子进程。拨远端 4445，把自己的 stdin/stdout 与隧道连接双向拷贝；同样做 §5.5.1 的握手改写。
 5. 子进程退出（或 Safari 隧道连接断开）→ 关监听、关 Client → 以子进程的退出码退出。收到 SIGINT / SIGTERM → 转发给子进程，等待最多 5 秒后强杀。
 
-### 4.2.1 `rchrome adb [addr] [--local-port 15037] [--remote-port 5037] [-- adb 参数]`
+### 4.2.1 `rchrome adb [addr] [--mode auto|device|server] [-- adb 参数]`
 
-远程 adb 的快捷方式。前提：远程 `serve --no-chrome --tcp 5037`（或任意 serve 加 `--tcp 5037`），远程 adb server 在跑。本机监听 127.0.0.1:15037 转发到远程 5037；默认不用 5037 是为了不跟本机 adb server 冲突。带 `-- <args>` 时执行一次 `adb -H 127.0.0.1 -P 15037 <args>` 后退出；不带时常驻并打印 `ADB_SERVER_SOCKET=tcp:127.0.0.1:15037` 的设置方法。隧道层 `tunnel.ServerOptions.Handlers` 支持多端口（`ServedTCPPorts` 按实际端口集合生成）。
+本机识别远程手机，两种模式，默认 `auto`（远程暴露了设备端口就 device，否则 server）。
 
-已知限制：本机与远程 adb 版本需一致（adb 客户端发现服务端版本不同会 kill 并重启服务端，跨机器做不到）；scrcpy 需另转发其隧道端口（27183）或用 `--tunnel-host`。
+**device 模式**（远程 `serve --adb`，v0.4）：
+- 远程：`adbExposer` 每 10 秒 `adb devices`，对每台 USB 手机（serial 不含 `:`、状态 device）保证 `service.adb.tcp.port == 5555`（否则 `adb -s S tcpip 5555`，等 adbd 重启）并 `adb -s S forward tcp:P tcp:5555`，P 从 15555 起按空位分配，最多 5 台；`--adb` 同时把 5037 和 15555–15559 放进隧道。拔出的手机 adb 自己会删 forward。
+- 本机：经隧道对远程 adb server 发 `host:list-forward`（一次连接一次查询，兼做可达性检查），取出 `<serial> tcp:1555x tcp:5555` 行；每台手机本机监听同号端口（占用则随机）→ 远程 P，并对该端口 `Prewarm(1)`；本机**自己的** adb server `adb connect 127.0.0.1:P`；轮询 `adb devices` 最多 90 秒等授权（unauthorized 时提示去手机上点允许）；退出时 `adb disconnect`。子进程环境里去掉 `ADB_SERVER_SOCKET`。单次模式只有一台手机时自动加 `-s`。
+- 效果：隧道里只有一条常驻的 adbd 协议连接，一条命令 1 个往返（A_OPEN/A_OKAY）；本机与远程 adb 版本无关；scrcpy 直接 `-s 127.0.0.1:P`。
+- 代价：手机第一次要授权本机的 adb 密钥；`adb tcpip` 使手机 adbd 同时监听自己 Wi-Fi 的 5555（重启恢复）。
+
+**server 模式**（远程 `--tcp 5037`）：本机监听 127.0.0.1:15037 转发到远程 5037；带 `-- <args>` 时执行一次 `adb -H 127.0.0.1 -P 15037 <args>`。一条 `adb shell` 开 3 条连接（版本、特性、服务），每条 2 个隧道往返，共约 6 RTT；`--prewarm N`（默认 3）让 `tunnel.Client.Prewarm` 预拨 N 条空闲连接，`Forward` 接到本机连接时直接交付，省掉握手那个 RTT。预拨连接空闲时由一个 1 字节读看守：远程关闭或说话就淘汰重拨；交付前用读截止时间打断看守并等它退出，再清掉截止时间。只适用于对端不先说话的协议（adb、adbd、HTTP）。已知限制：本机与远程 adb 版本需一致；scrcpy 需另转发 27183（`--scrcpy`）。
+
+**慢的根源与优化上限**：隧道走 DERP 中继时往返常在 0.5–1.5 秒，adb 每条命令的 RTT 数决定一切。server 模式 6 RTT → 加 prewarm 3 RTT → device 模式 1–2 RTT。中继本身的时延只能靠双方直连（都要有可互通的 UDP 端点，常见解法是两边都有公网 IPv6）或自建 DERP（tailcat 支持在地址里带自己的 DERP 区域，暂未在 rchrome 暴露）。
 
 ### 4.3.1 `rchrome list`
 

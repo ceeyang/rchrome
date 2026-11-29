@@ -51,7 +51,7 @@ const usageText = `rchrome — 一条命令让本机 Claude Code 操控远程主
   远程主机   rchrome serve [--safari]                 启动 Chrome 并打出地址（tc…）
   本机       rchrome connect <地址> [--name N --label 备注]   连通并注册到 Claude Code
   查看       rchrome list                              已连接的远程主机
-  远程 adb   远程 rchrome serve --no-chrome --tcp 5037 ；本机 rchrome adb <地址> [-- devices]
+  远程 adb   远程 rchrome serve --adb（--no-chrome 可不带浏览器）；本机 rchrome adb <地址> [-- devices]，本机自己的 adb 直连手机
   其它       rchrome forward <地址> | doctor | keygen | version
   全局参数   --verbose（打印隧道日志） --stable-key（用 ~/.rchrome/client.key.json 的持久身份，配合远程 serve --allow；同一身份同时只能一个进程在连）
   排障       rchrome doctor <地址>  ping 远程 serve 并探测 9222 / 5037 / 27183 是否放行
@@ -270,6 +270,8 @@ func runServe(args []string, verbose bool) (int, error) {
 	var tcp multiFlag
 	fs.Var(&tcp, "tcp", "额外暴露一个 TCP 端口，可多次。形式 <端口> 或 <隧道端口>:<主机>:<目标端口>，如 --tcp 5037（本机 adb server）、--tcp 5555:192.168.1.50:5555（局域网里某台 Android 的无线调试）")
 	noChrome := fs.Bool("no-chrome", false, "只暴露 --tcp 端口，不碰 Chrome")
+	adbExpose := fs.Bool("adb", false, "把插在这台机器上的 Android 手机暴露给本机（设备直连：每台手机 adb tcpip 5555 后映射到 15555+；同时暴露 5037）。本机 rchrome adb <地址> 自动识别")
+	adbPath := fs.String("adb-path", "", "--adb 用的 adb 路径（默认 PATH 或常见 SDK 目录）")
 	attach := fs.Bool("attach", false, "不新开 profile：接管这台机器上正在运行、已登录的 Chrome（需先在它的 chrome://inspect/#remote-debugging 勾选 Allow remote debugging，Chrome 144+）；--profile 可指定 user-data-dir")
 	jsonOut := fs.Bool("json", false, "机器可读输出")
 	var allow multiFlag
@@ -307,8 +309,26 @@ func runServe(args []string, verbose bool) (int, error) {
 		extra[tp] = tcpHandler(target, logf)
 		extraDesc = append(extraDesc, fmt.Sprintf("%d → %s", tp, target))
 	}
+	var exposer *adbExposer
+	if *adbExpose {
+		adbBin, err := findADB(*adbPath)
+		if err != nil {
+			return codeGeneric, err
+		}
+		if _, ok := extra[adbServerPort]; !ok {
+			extra[adbServerPort] = tcpHandler(fmt.Sprintf("127.0.0.1:%d", adbServerPort), logf)
+			extraDesc = append(extraDesc, fmt.Sprintf("%d → adb server", adbServerPort))
+		}
+		for p := adbDevPortBase; p < adbDevPortBase+adbDevPortMax; p++ {
+			if _, ok := extra[uint16(p)]; !ok {
+				extra[uint16(p)] = tcpHandler(fmt.Sprintf("127.0.0.1:%d", p), logf)
+			}
+		}
+		extraDesc = append(extraDesc, fmt.Sprintf("%d-%d → 手机 adbd（设备直连）", adbDevPortBase, adbDevPortBase+adbDevPortMax-1))
+		exposer = &adbExposer{adb: adbBin, logf: logf}
+	}
 	if *noChrome && len(extra) == 0 {
-		return codeGeneric, errors.New("--no-chrome 需要至少一个 --tcp / --no-chrome needs --tcp")
+		return codeGeneric, errors.New("--no-chrome 需要至少一个 --tcp 或 --adb / --no-chrome needs --tcp or --adb")
 	}
 	if *attach {
 		a, err := chrome.FindAttach(*profile)
@@ -457,7 +477,7 @@ func runServe(args []string, verbose bool) (int, error) {
 	if *jsonOut {
 		out := map[string]any{
 			"addr": srv.Addr, "os": runtime.GOOS, "relay": srv.RegionName, "persistent": *keyMode != "new",
-			"connect": connectCmd, "tcp_ports": tcpPorts,
+			"connect": connectCmd, "tcp_ports": tcpPorts, "adb": exposer != nil,
 		}
 		if !*noChrome {
 			out["port"] = tunnelPort
@@ -487,6 +507,9 @@ func runServe(args []string, verbose bool) (int, error) {
 		for _, d := range extraDesc {
 			fmt.Printf("🐈 额外端口   %s\n", d)
 		}
+		if exposer != nil && !*noChrome {
+			connectCmd += "\n   rchrome adb " + srv.Addr + "        # 手机"
+		}
 		fmt.Printf("在本机运行：\n   %s\n\nCtrl+C 结束", connectCmd)
 		if *attach {
 			fmt.Print("（不会关闭你的 Chrome）")
@@ -495,6 +518,12 @@ func runServe(args []string, verbose bool) (int, error) {
 			fmt.Print("（会一起关闭 Chrome）")
 		}
 		fmt.Println()
+	}
+	if exposer != nil {
+		if !*jsonOut {
+			exposer.print = func(f string, a ...any) { fmt.Printf(f, a...) }
+		}
+		go exposer.run(ctx)
 	}
 	<-ctx.Done()
 	if !*jsonOut {
@@ -1044,92 +1073,6 @@ func runForward(args []string, verbose bool) (int, error) {
 
 // ---------------------------------------------------------------- adb
 
-func runADB(args []string, verbose bool) (int, error) {
-	fs := flag.NewFlagSet("adb", flag.ContinueOnError)
-	fs.Usage = func() {
-		fmt.Fprint(fs.Output(), "用法: rchrome adb [tc地址] [flags] [-- adb参数...]\n把远程机器的 adb server（5037）映射到本机。远程先运行 rchrome serve --no-chrome --tcp 5037（手机插在远程机器上）。\n不带 adb 参数时常驻前台并打印要设置的环境变量；带 -- devices 之类参数时执行一次后退出。\n\n")
-		fs.PrintDefaults()
-	}
-	localPort := fs.Int("local-port", 15037, "本机监听端口（别用 5037，会跟本机 adb server 冲突）")
-	remotePort := fs.Int("remote-port", 5037, "远程 adb server 端口")
-	scrcpy := fs.Bool("scrcpy", false, "同时为 scrcpy 转发数据通道（本机 37183 → 远程 27183；远程 serve 需带 --tcp 27183），并打印可直接运行的 scrcpy 命令")
-	fs.BoolVar(&verbose, "verbose", verbose, "隧道日志输出到 stderr")
-	var adbArgs []string
-	for i, a := range args {
-		if a == "--" {
-			adbArgs = args[i+1:]
-			args = args[:i]
-			break
-		}
-	}
-	pos, err := parseInterspersed(fs, args)
-	if err != nil {
-		return codeGeneric, err
-	}
-	addr := ""
-	if len(pos) > 0 {
-		addr = strings.TrimSpace(pos[0])
-	} else if saved, err := config.LoadConnect(); err == nil {
-		addr = saved.Addr
-	}
-	if addr == "" {
-		return codeGeneric, config.ErrNoConnect
-	}
-	logf, _, closeLog := newLogger(verbose, logPath("adb"))
-	defer closeLog()
-	ctx, cancel := signalContext()
-	defer cancel()
-	keyPath := clientKeyPath()
-	cl, err := tunnel.NewClient(addr, keyPath, logf)
-	if err != nil {
-		return codeTunnel, err
-	}
-	defer cl.Close()
-	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", *localPort))
-	if err != nil {
-		return codeGeneric, fmt.Errorf("本机端口 %d 被占用 / local port busy: %w", *localPort, err)
-	}
-	defer ln.Close()
-	go cl.Forward(ctx, ln, uint16(*remotePort), nil)
-	sock := fmt.Sprintf("tcp:127.0.0.1:%d", *localPort)
-	const scrcpyRemote, scrcpyLocal = 27183, 37183
-	if *scrcpy {
-		ln2, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", scrcpyLocal))
-		if err != nil {
-			return codeGeneric, fmt.Errorf("本机端口 %d 被占用 / local port busy: %w", scrcpyLocal, err)
-		}
-		defer ln2.Close()
-		go cl.Forward(ctx, ln2, scrcpyRemote, nil)
-	}
-
-	if len(adbArgs) > 0 {
-		adb, err := exec.LookPath("adb")
-		if err != nil {
-			return codeGeneric, errors.New("本机找不到 adb，请安装 platform-tools / adb not found in PATH")
-		}
-		cmd := exec.CommandContext(ctx, adb, append([]string{"-H", "127.0.0.1", "-P", strconv.Itoa(*localPort)}, adbArgs...)...)
-		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-		if err := cmd.Run(); err != nil {
-			var ee *exec.ExitError
-			if errors.As(err, &ee) {
-				return ee.ExitCode(), nil
-			}
-			return codeGeneric, err
-		}
-		return codeOK, nil
-	}
-	fmt.Printf("✓ 远程 adb server 已映射到本机 %s\n\n在要用 adb 的终端里执行（之后 adb 都会走远程设备）：\n   export ADB_SERVER_SOCKET=%s        # macOS / Linux\n   $env:ADB_SERVER_SOCKET='%s'       # Windows PowerShell\n或者单次：adb -H 127.0.0.1 -P %d devices\n", sock, sock, sock, *localPort)
-	if *scrcpy {
-		fmt.Printf("\n✓ scrcpy 数据通道已映射：本机 %d → 远程 %d（远程 serve 必须带 --tcp %d）\n   ADB_SERVER_SOCKET=%s scrcpy --force-adb-forward --port %d --tunnel-port %d\n", scrcpyLocal, scrcpyRemote, scrcpyRemote, sock, scrcpyRemote, scrcpyLocal)
-	} else {
-		fmt.Printf("\nscrcpy 还需要一条数据通道：改用 rchrome adb --scrcpy，远程 serve 加 --tcp 27183\n")
-	}
-	fmt.Printf("\n注意：本机与远程的 adb 版本要一致（platform-tools），否则 adb 会试图重启服务端而失败。\nCtrl+C 结束\n")
-	<-ctx.Done()
-	fmt.Println()
-	return codeOK, nil
-}
-
 // ---------------------------------------------------------------- list / doctor / keygen
 
 func runList(args []string) (int, error) {
@@ -1263,6 +1206,7 @@ func probePorts(addr, keyPath string, logf tunnel.Logf) {
 		{defaultPort, "Chrome 调试端口", "（serve 默认放行，--no-chrome 时不放）"},
 		{5037, "adb server", "（远程要带 --tcp 5037）"},
 		{27183, "scrcpy 数据通道", "（远程要带 --tcp 27183）"},
+		{adbDevPortBase, "手机设备直连端口", "（远程要带 --adb）"},
 	}
 	for _, p := range ports {
 		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
