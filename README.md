@@ -33,15 +33,21 @@ $env:RCHROME_RUN='serve'; irm https://raw.githubusercontent.com/ceeyang/rchrome/
 
 ```
 $ rchrome serve
-🐈 Chrome/142.0.7444.59 已启动   调试端口 9222   中继 Tokyo
+🐈 已接管正在运行的 Chrome/158（已登录的现有 Chrome，profile …）   中继 Tokyo
+   注意：隧道对端能以你当前登录的身份操作这个浏览器
 🐈 地址（持久，重启不变）
    tcpGFwWCCw3PY83iIXXiEknBhGp-8nonNJz…
+🐈 额外端口   5037 → adb server
+🐈 额外端口   15555-15559 → 手机 adbd（设备直连）
 
 在本机运行：
    rchrome connect tcpGFwWCCw3PY83iIXXiEknBhGp-8nonNJz…
+   rchrome adb tcpGFwWCCw3PY83iIXXiEknBhGp-8nonNJz…        # 手机
 
-Ctrl+C 结束（会一起关闭 Chrome）
+Ctrl+C 结束（不会关闭你的 Chrome）
 ```
+
+默认接管的是远程机器上**你正在用、已登录**的那个 Chrome，需要在它里面勾一次开关（见下一节）；没勾之前 serve 照样起来，横幅会提示。想要一个干净的独立 profile 就 `rchrome serve --new`。
 
 本机：
 
@@ -56,13 +62,15 @@ $ rchrome connect tcpGFwWCCw3PY83iIXXiEknBhGp-8nonNJz… --name win-office --lab
 
 之后不用再碰 rchrome。每次新开 Claude Code 会话，它自动拉起 `rchrome mcp`，后者自己建隧道、起官方 chrome-devtools-mcp，会话结束自动断开。远程只要 `rchrome serve` 还在跑即可。
 
-## 不新开 profile，直接操作远程已登录的 Chrome
+## 默认直接操作远程已登录的 Chrome；`--new` 才新开 profile
 
-默认的 `serve` 会用独立 profile 起一个干净的 Chrome。想让 Claude 操作远程机器上**正在用、已经登录**的那个 Chrome，用 `--attach`：
+`serve` 默认不新开 Chrome，而是接管远程机器上**正在用、已经登录**的那个：
 
-1. 在远程 Chrome（144+）地址栏打开 `chrome://inspect/#remote-debugging`，勾选 **Allow remote debugging for this browser instance**。只需一次，Chrome 重启后仍有效。
-2. 远程运行 `rchrome serve --attach`（不会动你的 Chrome，Ctrl+C 也不会关它）。
+1. 在远程 Chrome（144+）地址栏打开 `chrome://inspect/#remote-debugging`，勾选 **Allow remote debugging for this browser instance**。只需一次，Chrome 重启后仍有效；serve 已经在跑也不用重开，勾完立刻接上。
+2. 远程运行 `rchrome serve`（不会动你的 Chrome，Ctrl+C 也不会关它）。Chrome 低于 144 没有这个开关，横幅会提示先升级，或改用 `--new`。
 3. 本机照常 `rchrome connect`。
+
+`rchrome serve --new` 则用独立 profile（`~/.rchrome/profile`）起一个干净的 Chrome，退出时一起关掉；`--headless`、`--no-launch`、`--keep-chrome`、`--chrome`、`--port` 都只对这种模式有意义，带了任意一个就等于 `--new`。
 
 原理：Chrome 开了这个开关后会在 profile 目录写 `DevToolsActivePort`（端口 + 带随机令牌的 WebSocket 路径），并且对 `/json/version` 之类的发现接口回 404。rchrome 读这个文件，自己回答 `/json/version` 并把 WebSocket 握手原样转给 Chrome，所以本机的 chrome-devtools-mcp / Playwright 不用任何改动。Chrome 重启换了端口或令牌也不用重启 rchrome。Edge / Brave / Chromium 用 `--profile <user-data-dir>` 指定。
 
@@ -115,7 +123,7 @@ rchrome connect tc… --backend safari        # 本机
 ## 子命令
 
 ```
-rchrome serve     [--attach] [--no-adb] [--tcp 5037] [--no-chrome] [--port 9222] [--headless] [--no-launch] [--keep-chrome] [--allow nodekey:…] [--safari] [--key new]
+rchrome serve     [--new] [--no-adb] [--tcp 5037] [--no-chrome] [--port 9222] [--headless] [--no-launch] [--keep-chrome] [--allow nodekey:…] [--safari] [--key new]
 rchrome adb       [tc地址] [--mode auto|device|server] [-- adb参数]  本机 adb 识别远程手机（远程 serve 默认暴露的设备端口最快）
 rchrome connect   <tc地址> [--name N] [--label 备注] [--backend devtools|playwright|both|safari] [--scope user|project|local] [--no-register]
 rchrome list                                   已连接的远程主机
@@ -146,7 +154,7 @@ rchrome serve ── tailcat Server ══ WireGuard 隧道（打洞，失败走
 - 默认每个 rchrome 进程用一把随机身份：中继和 WireGuard 都按身份认人，两个进程共用一把 key 会互相抢会话（表现为一个通、另一个 12 秒超时「Connection reset」）。所以同一把 `--stable-key` 身份同时只能有一个进程在连。
 - 连不上先跑 `rchrome doctor <地址>`：它会说明是远程 serve 没在跑、端口没加 `--tcp`、还是端口放行了但远程那个服务（如 adb server）没起。
 - 调试端口只监听远程机的 127.0.0.1，不暴露到局域网；只有隧道对端能到达。
-- `serve` 启动的 Chrome 使用独立 profile（`~/.rchrome/profile`），不碰日常 Chrome 的登录态；但你在这个 profile 里登录的网站，隧道对端能操作。
+- `serve` 默认接管你正在用的 Chrome，隧道对端能以你当前登录的身份操作所有网站；`--new` 启动的 Chrome 使用独立 profile（`~/.rchrome/profile`），不碰日常 Chrome 的登录态，但你在这个 profile 里登录的网站，隧道对端同样能操作。
 - 打洞失败时走 Tailscale 公共 DERP 中继，端到端 WireGuard 加密，中继只见密文。
 - 不用时 Ctrl+C 结束 `serve`。
 

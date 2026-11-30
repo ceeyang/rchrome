@@ -48,7 +48,7 @@ const (
 
 const usageText = `rchrome — 一条命令让本机 Claude Code 操控远程主机的 Chrome
 
-  远程主机   rchrome serve [--safari]                 启动 Chrome、放行插着的手机（有 adb 即可），打出地址（tc…）
+  远程主机   rchrome serve [--new|--safari]           接管你正在用的 Chrome（--new 改为新开独立 profile）、放行插着的手机，打出地址（tc…）
   本机       rchrome connect <地址> [--name N --label 备注]   连通并注册到 Claude Code
   查看       rchrome list                              已连接的远程主机
   远程 adb   远程 rchrome serve 默认就带手机（--no-chrome 不带浏览器，--no-adb 不带手机）；本机 rchrome adb <地址> [-- devices]，本机自己的 adb 直连手机
@@ -253,18 +253,29 @@ func buildInstructions(name, label, desc string) string {
 
 // ---------------------------------------------------------------- serve
 
+// chromeMajor parses "136.0.7103.114" → 136; 0 when unknown.
+func chromeMajor(ver string) int {
+	major, _, _ := strings.Cut(ver, ".")
+	n, err := strconv.Atoi(major)
+	if err != nil {
+		return 0
+	}
+	return n
+}
+
 func runServe(args []string, verbose bool) (int, error) {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.Usage = func() {
-		fmt.Fprint(fs.Output(), "用法: rchrome serve [flags]\n在远程主机上运行：启动 Chrome（独立 profile、调试端口）并把它通过加密隧道暴露给本机。\n")
+		fmt.Fprint(fs.Output(), "用法: rchrome serve [flags]\n在远程主机上运行：把这台机器上你正在用的 Chrome（默认）或新开的独立 profile Chrome（--new）通过加密隧道暴露给本机，同时放行插着的手机。\n")
 		fs.PrintDefaults()
 	}
-	port := fs.Int("port", defaultPort, "Chrome 调试端口（被占用时自动换一个；隧道对外固定暴露 9222，本机 connect 不用改）")
-	profile := fs.String("profile", "", "Chrome user-data-dir（默认 ~/.rchrome/profile；Chrome 136+ 不允许用默认 profile）")
-	chromePath := fs.String("chrome", "", "浏览器可执行文件路径（默认自动查找 Chrome / Edge）")
-	noLaunch := fs.Bool("no-launch", false, "不启动 Chrome，只转发已在 127.0.0.1:<port> 运行的调试端口")
-	keepChrome := fs.Bool("keep-chrome", false, "退出时不关闭 Chrome")
-	headless := fs.Bool("headless", false, "以 --headless=new 启动 Chrome")
+	newChrome := fs.Bool("new", false, "不接管现有 Chrome，改为新开一个独立 profile 的 Chrome（干净、无登录态，退出时一起关掉）")
+	port := fs.Int("port", defaultPort, "--new：Chrome 调试端口（被占用时自动换一个；隧道对外固定暴露 9222，本机 connect 不用改）")
+	profile := fs.String("profile", "", "要接管的 user-data-dir（默认按 Chrome → Edge → Chromium → Brave 的标准目录找）；--new 时是新 profile 目录（默认 ~/.rchrome/profile）")
+	chromePath := fs.String("chrome", "", "--new：浏览器可执行文件路径（默认自动查找 Chrome / Edge）")
+	noLaunch := fs.Bool("no-launch", false, "--new：不启动 Chrome，只转发已在 127.0.0.1:<port> 运行的调试端口")
+	keepChrome := fs.Bool("keep-chrome", false, "--new：退出时不关闭 Chrome")
+	headless := fs.Bool("headless", false, "--new：以 --headless=new 启动 Chrome")
 	keyMode := fs.String("key", "", "'new' = 本次用一次性密钥（地址一次性）；默认用持久密钥，地址固定")
 	safari := fs.Bool("safari", false, "macOS：不启动 Chrome，改为通过隧道暴露 safaridriver --mcp（Safari 27+）")
 	var tcp multiFlag
@@ -273,7 +284,7 @@ func runServe(args []string, verbose bool) (int, error) {
 	adbExpose := fs.Bool("adb", false, "强制暴露插在这台机器上的 Android 手机，找不到 adb 时报错。默认就是自动开：机器上找得到 adb 就暴露（设备直连：每台手机 adb tcpip 5555 后映射到 15555+，同时暴露 5037），找不到就跳过。本机 rchrome adb <地址> 自动识别")
 	noADB := fs.Bool("no-adb", false, "不暴露手机 / adb")
 	adbPath := fs.String("adb-path", "", "adb 路径（默认 PATH 或常见 SDK 目录）")
-	attach := fs.Bool("attach", false, "不新开 profile：接管这台机器上正在运行、已登录的 Chrome（需先在它的 chrome://inspect/#remote-debugging 勾选 Allow remote debugging，Chrome 144+）；--profile 可指定 user-data-dir")
+	attach := fs.Bool("attach", false, "（默认行为，保留兼容）接管这台机器上正在运行、已登录的 Chrome：需在它的 chrome://inspect/#remote-debugging 勾选 Allow remote debugging（Chrome 144+），勾完立刻生效，不用重开 serve")
 	jsonOut := fs.Bool("json", false, "机器可读输出")
 	var allow multiFlag
 	fs.Var(&allow, "allow", "只允许这些客户端 nodekey:… 连接（可多次；本机用 rchrome keygen 查看）")
@@ -294,9 +305,21 @@ func runServe(args []string, verbose bool) (int, error) {
 		chromePort  = *port
 		inst        *chrome.Instance
 	)
-	if *attach && *safari {
-		return codeGeneric, errors.New("--attach 和 --safari 不能同时用 / mutually exclusive")
+	explicitNew := *newChrome
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "no-launch", "headless", "chrome", "keep-chrome", "port":
+			explicitNew = true
+		}
+	})
+	if *attach && explicitNew {
+		return codeGeneric, errors.New("--attach 和 --new / --no-launch / --headless / --chrome / --keep-chrome / --port 不能同时用 / mutually exclusive")
 	}
+	if (*attach || explicitNew) && *safari {
+		return codeGeneric, errors.New("--safari 不能和 --attach / --new 同时用 / mutually exclusive")
+	}
+	attachMode := !explicitNew && !*safari && !*noChrome
+	var attachPending string // non-empty: attached browser has not enabled the switch yet
 	extra := map[uint16]func(net.Conn, string){}
 	var extraDesc []string
 	for _, spec := range tcp {
@@ -339,15 +362,30 @@ func runServe(args []string, verbose bool) (int, error) {
 	if *noChrome && len(extra) == 0 {
 		return codeGeneric, errors.New("--no-chrome 需要至少一个 --tcp，或者这台机器上有 adb（现在没找到）/ --no-chrome needs --tcp or a usable adb")
 	}
-	if *attach {
+	if attachMode {
 		a, err := chrome.FindAttach(*profile)
-		if err != nil {
+		switch {
+		case err == nil:
+			browserDesc = a.Browser() + "（已登录的现有 Chrome，profile " + a.UserDataDir + "）"
+			logf("attach: %s port %d ws %s", a.UserDataDir, a.Port, a.WSPath)
+		case errors.Is(err, chrome.ErrNotEnabled):
+			dir, ver := chrome.InstalledProfile(*profile)
+			if dir == "" {
+				return codeNoChrome, fmt.Errorf("这台机器上没找到 Chrome / Edge 的 profile 目录（--profile 指定，或 rchrome serve --new 新开一个）/ no browser profile found")
+			}
+			attachPending = "还没接上你的 Chrome。在这台机器的 Chrome 地址栏打开 chrome://inspect/#remote-debugging，勾选「Allow remote debugging for this browser instance」，勾完立刻生效，不用重开 rchrome。"
+			if m := chromeMajor(ver); m > 0 && m < 144 {
+				attachPending += fmt.Sprintf("\n   现在装的是 Chrome %s，这个开关要 144+：请先升级 Chrome；或者 rchrome serve --new 新开一个独立 profile 的 Chrome（无登录态）。", ver)
+			} else {
+				attachPending += "\n   不想接管自己的 Chrome 就 rchrome serve --new 新开一个独立 profile 的 Chrome（无登录态）。"
+			}
+			browserDesc = "你的 Chrome（开关未勾选，profile " + dir + "）"
+			logf("attach pending: %v", err)
+		default:
 			return codeNoChrome, err
 		}
-		browserDesc = a.Browser() + "（已登录的现有 Chrome，profile " + a.UserDataDir + "）"
-		h := chrome.AttachHandler(a.UserDataDir, logf)
+		h := chrome.AttachHandler(*profile, logf)
 		handler = func(c net.Conn, peer string) { h(c) }
-		logf("attach: %s port %d ws %s", a.UserDataDir, a.Port, a.WSPath)
 	} else if *noChrome {
 		browserDesc = "（未暴露浏览器）"
 	} else if *safari {
@@ -492,8 +530,9 @@ func runServe(args []string, verbose bool) (int, error) {
 			out["port"] = tunnelPort
 			out["browser"] = browserDesc
 			out["safari"] = *safari
-			out["attach"] = *attach
-			if !*safari && !*attach {
+			out["attach"] = attachMode
+			out["attach_pending"] = attachPending != ""
+			if !*safari && !attachMode {
 				out["chrome_port"] = chromePort
 			}
 		}
@@ -503,7 +542,9 @@ func runServe(args []string, verbose bool) (int, error) {
 			fmt.Printf("🐈 隧道已就绪   中继 %s\n", srv.RegionName)
 		} else if *safari {
 			fmt.Printf("🐈 safaridriver 已就绪   %s\n   请确认 Safari → 开发 → 已勾选「允许远程自动化和外部代理」\n", browserDesc)
-		} else if *attach {
+		} else if attachPending != "" {
+			fmt.Printf("🐈 隧道已就绪   中继 %s\n🐈 浏览器   %s\n", srv.RegionName, attachPending)
+		} else if attachMode {
 			fmt.Printf("🐈 已接管正在运行的 %s   中继 %s\n   注意：隧道对端能以你当前登录的身份操作这个浏览器\n", browserDesc, srv.RegionName)
 		} else {
 			fmt.Printf("🐈 %s 已启动   调试端口 %d   中继 %s\n", browserDesc, chromePort, srv.RegionName)
@@ -523,7 +564,7 @@ func runServe(args []string, verbose bool) (int, error) {
 			connectCmd += "\n   rchrome adb " + srv.Addr + "        # 手机"
 		}
 		fmt.Printf("在本机运行：\n   %s\n\nCtrl+C 结束", connectCmd)
-		if *attach {
+		if attachMode {
 			fmt.Print("（不会关闭你的 Chrome）")
 		}
 		if inst != nil && !*keepChrome {

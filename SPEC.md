@@ -50,7 +50,7 @@
 
 | # | 要求 |
 |---|---|
-| G1 | 远程主机：`rchrome serve` 一条命令 → 自动找到并启动 Chrome（调试模式、独立 profile）→ 打出一个地址串和「本机该敲的命令」 |
+| G1 | 远程主机：`rchrome serve` 一条命令 → 接管用户正在用的 Chrome（`--new` 才新开独立 profile）→ 打出一个地址串和「本机该敲的命令」 |
 | G2 | 本机：`rchrome connect <地址>` 一条命令 → 验证连通 → 自动把 MCP 注册进 Claude Code → 打印「可以用了」 |
 | G3 | 之后用户完全不再碰 rchrome：每次新开 Claude Code，MCP 子进程自动拉隧道、自动起 chrome-devtools-mcp，会话结束自动断 |
 | G4 | 远程主机重启 `serve`，地址不变（持久密钥），本机不用重新 connect |
@@ -157,7 +157,8 @@ $ rchrome connect tcomFwWCCcjS5nKNqAod034nWoJZW0LZqDhhC8U_dKdnDRYQ8uNGFpGQEu
 | flag | 默认 | 说明 |
 |---|---|---|
 | `--port` | 9222 | Chrome 调试端口。被占用（常见：用户日常的 Chrome 已开了 9222）时自动换一个空闲端口。**隧道对外固定暴露 9222**，与 Chrome 实际端口无关，所以本机 `connect` 永远不用指定端口 |
-| `--profile` | `~/.rchrome/profile` | Chrome user-data-dir。**必须**是非默认目录，Chrome 136+ 拒绝在默认 profile 上开调试端口 |
+| `--new` | false | 不接管现有 Chrome，新开独立 profile 的 Chrome（v0.4.2 前的默认）。`--no-launch` / `--headless` / `--chrome` / `--keep-chrome` / `--port` 任意一个出现即视为 `--new` |
+| `--profile` | 标准目录 / `~/.rchrome/profile` | 默认模式下是要接管的 user-data-dir；`--new` 下是新 profile 目录，**必须**是非默认目录，Chrome 136+ 拒绝在默认 profile 上开调试端口 |
 | `--chrome <path>` | 自动查找 | 指定浏览器可执行文件 |
 | `--no-launch` | false | 不启动 Chrome，只把已经在跑的 `127.0.0.1:<port>` 搬出去 |
 | `--keep-chrome` | false | Ctrl+C 时不关 Chrome |
@@ -167,7 +168,7 @@ $ rchrome connect tcomFwWCCcjS5nKNqAod034nWoJZW0LZqDhhC8U_dKdnDRYQ8uNGFpGQEu
 | `--safari` | false | macOS 专用。不启动 Chrome；每个隧道连接拉起一个 `/usr/bin/safaridriver --mcp` 进程并桥接其 stdio。与 `--port` / `--profile` / `--chrome` / `--headless` 互斥 |
 | `--tcp <spec>` | 无 | 额外暴露 TCP 端口，可多次：`5037` 表示远程 127.0.0.1:5037；`5555:192.168.1.50:5555` 表示隧道端口 5555 → 远程局域网某主机。9222 / 4445 保留。处理函数就是拨目标再双向拷贝 |
 | `--no-chrome` | false | 只暴露 `--tcp` 端口，不启动也不检查 Chrome |
-| `--attach` | false | **不新开 profile**，接管这台机器上正在运行、已登录的 Chrome（见 §4.1.1）。`--profile` 此时表示要接管的 user-data-dir（默认按 Chrome → Edge → Chromium → Brave 的标准目录找）。与 `--safari` 互斥 |
+| `--attach` | true（默认行为） | 接管这台机器上正在运行、已登录的 Chrome（见 §4.1.1）。保留兼容，与 `--new` 系列互斥 |
 
 行为：
 1. 查找 Chrome（§5.2）。找不到 → 退出码 2，提示 `--chrome`。
@@ -177,13 +178,13 @@ $ rchrome connect tcomFwWCCcjS5nKNqAod034nWoJZW0LZqDhhC8U_dKdnDRYQ8uNGFpGQEu
 5. 阻塞直到 SIGINT / SIGTERM：关闭 Server，按 `--keep-chrome` 决定是否结束 Chrome（Windows 上要结束整棵进程树）。
 6. `--safari` 时，步骤 1、2 换成：检查 `/usr/bin/safaridriver --help` 输出含 `--mcp`（Safari 27+），否则退出码 6 并提示升级 Safari。隧道上暴露约定端口 **4445**（常量 `SafariMCPPort`）。OnTCP 收到连接 → 启动 `/usr/bin/safaridriver --mcp` → 连接与进程 stdin/stdout 双向拷贝 → 连接断开即结束进程。同一时刻只允许一个连接（safaridriver 只支持一个会话），第二个连接收到一行 JSON-RPC error 后关闭。「允许远程自动化和外部代理」是 Safari 的用户设置，rchrome 只能提示，不能代为勾选。
 
-### 4.1.1 `serve --attach`：接管已登录的现有 Chrome
+### 4.1.1 默认模式：接管已登录的现有 Chrome（v0.4.2 起默认，原 `--attach`）
 
 前提：远程 Chrome 144+，用户在 `chrome://inspect/#remote-debugging` 勾过「Allow remote debugging for this browser instance」（持久设置）。此时 Chrome 在 `<user-data-dir>/DevToolsActivePort` 写两行：端口、`/devtools/browser/<随机令牌>`；只有这个令牌路径接受 WebSocket 升级，`/json/version` 等发现接口一律 404（实测 Chrome 158，端口空闲时取 9222）。Host 头只要求是 localhost / IP 字面量，端口不校验，所以本机转发端口不同也能连。
 
 实现（`internal/chrome/attach.go`）：
 1. 定位 user-data-dir：macOS `~/Library/Application Support/Google/Chrome`，Windows `%LocalAppData%\Google\Chrome\User Data`，Linux `~/.config/google-chrome`；Edge / Chromium / Brave 同理作为兜底；`--profile` 覆盖。
-2. 读 `DevToolsActivePort`，拨一下端口确认 Chrome 还活着（文件可能是上次残留）；读 `Last Version` 得到版本号。缺文件或端口没人听 → 退出码 2，提示去 chrome://inspect 勾选。
+2. 读 `DevToolsActivePort`，拨一下端口确认 Chrome 还活着（文件可能是上次残留）；读 `Last Version` 得到版本号。缺文件或端口没人听 → **不退出**：隧道照常启动，横幅提示去 chrome://inspect 勾选（`Last Version` < 144 时另提示升级或 `--new`），处理函数每个连接重新搜索标准目录，勾完即生效；找不到任何 profile 目录才退出码 2。
 3. 隧道处理函数按连接工作：先读完 HTTP 头块（原始字节保留）。`GET /json/version`（及 `/json`、`/json/list`）→ 本地合成响应，`webSocketDebuggerUrl` = `ws://<请求的 Host 头><令牌路径>`，`Browser` = `Chrome/<Last Version>`；其它请求（即 WebSocket 升级）→ 拨真实端口，把已读的原始头字节和缓冲余量原样写过去，然后双向拼接。每个连接都重新读 `DevToolsActivePort`，Chrome 重启换端口 / 令牌不需要重启 rchrome。
 4. 不启动也不关闭 Chrome；输出里明确提示「隧道对端能以你当前登录的身份操作这个浏览器」。
 
@@ -542,7 +543,7 @@ Homebrew tap `ceeyang/tap`、Scoop bucket、`go install github.com/ceeyang/rchro
 
 - **地址串就是密钥。** 拿到地址串的人可以完全操作远程 Chrome，包括其中已登录的网站。不要贴到公开群组。要更保险，用 `rchrome keygen` + `serve --allow`。
 - **调试端口没有鉴权。** rchrome 只把它暴露给隧道对端，Chrome 本身仍只监听 127.0.0.1，不会暴露到局域网。
-- **独立 profile。** `serve` 启动的 Chrome 用 `~/.rchrome/profile`，不碰用户日常 Chrome 的 cookie。但用户若在这个 profile 里登录了网站，这些登录态对隧道对端可见。
+- **默认接管用户自己的 Chrome。** 隧道对端能以用户当前登录身份操作所有网站，横幅明示；`--new` 启动的 Chrome 用 `~/.rchrome/profile`，不碰日常 Chrome 的 cookie，但用户若在这个 profile 里登录了网站，这些登录态对隧道对端同样可见。
 - **公共中继只看到密文。** 打洞失败时流量经 Tailscale 公共 DERP 中继，端到端 WireGuard 加密，中继无法解密。中继有限速，仅作兜底。
 - **用完就关。** 不需要时 Ctrl+C 结束 `serve`。
 

@@ -61,6 +61,24 @@ func DefaultUserDataDirs() []string {
 	}
 }
 
+// InstalledProfile returns the user-data-dir that would be attached (dir, or
+// the first standard directory that exists) and the browser version recorded
+// in its "Last Version" file, so callers can explain why attaching is not yet
+// possible. The version is empty when unknown.
+func InstalledProfile(dir string) (string, string) {
+	dirs := []string{dir}
+	if dir == "" {
+		dirs = DefaultUserDataDirs()
+	}
+	for _, d := range dirs {
+		if st, err := os.Stat(d); err == nil && st.IsDir() {
+			v, _ := os.ReadFile(filepath.Join(d, "Last Version"))
+			return d, strings.TrimSpace(string(v))
+		}
+	}
+	return "", ""
+}
+
 // FindAttach locates a running browser with remote debugging enabled. dir, if
 // non-empty, is the only user-data-dir considered.
 func FindAttach(dir string) (*Attach, error) {
@@ -137,7 +155,9 @@ func (a *Attach) Browser() string {
 // client at the tokenised WebSocket path; everything else, i.e. the WebSocket
 // upgrade itself, is spliced byte-for-byte to the real debugging port. The
 // DevToolsActivePort file is re-read per request so a restarted Chrome keeps
-// working without restarting rchrome.
+// working without restarting rchrome; dir "" searches the standard
+// user-data-dirs each time, so enabling the switch after serve started is
+// enough.
 func AttachHandler(dir string, logf func(string, ...any)) func(net.Conn) {
 	return func(c net.Conn) {
 		defer c.Close()
@@ -157,7 +177,7 @@ func AttachHandler(dir string, logf func(string, ...any)) func(net.Conn) {
 		if len(fields) >= 2 {
 			method, path = fields[0], fields[1]
 		}
-		a, err := ReadAttach(dir)
+		a, err := FindAttach(dir)
 		if err != nil {
 			msg := err.Error()
 			fmt.Fprintf(c, "HTTP/1.1 503 remote Chrome has no remote debugging enabled - see chrome://inspect/#remote-debugging\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(msg), msg)
