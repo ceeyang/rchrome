@@ -25,7 +25,7 @@ curl -fsSL https://raw.githubusercontent.com/ceeyang/rchrome/main/scripts/instal
 $env:RCHROME_RUN='serve'; irm https://raw.githubusercontent.com/ceeyang/rchrome/main/scripts/install.ps1 | iex
 ```
 
-脚本从 GitHub Releases 下载对应平台的单文件二进制，sha256 校验后放进 PATH。本机侧另需 Node.js 20+（官方 chrome-devtools-mcp 通过 npx 运行），远程主机不需要。
+带 `serve` 的写法装完立刻启动：Chrome、插着的手机（机器上有 adb 时）一起放进隧道，不用再加参数。脚本从 GitHub Releases 下载对应平台的单文件二进制，sha256 校验后放进 PATH。本机侧另需 Node.js 20+（官方 chrome-devtools-mcp 通过 npx 运行），远程主机不需要。
 
 ## 用法
 
@@ -72,7 +72,7 @@ $ rchrome connect tcpGFwWCCw3PY83iIXXiEknBhGp-8nonNJz… --name win-office --lab
 
 ```bash
 # 远程（手机插在这台上，已开 USB 调试并授权过这台电脑；adb 已装）
-rchrome serve --adb                 # 和浏览器一起暴露；只要手机就加 --no-chrome
+rchrome serve                       # 默认就一起暴露手机（机器上装了 adb 即可）；只要手机加 --no-chrome，不要手机加 --no-adb
 # 本机
 rchrome adb <tc地址>                 # 常驻：手机接进本机自己的 adb server，然后在任意终端：
 adb devices                          #   127.0.0.1:15555  device
@@ -81,7 +81,7 @@ scrcpy -s 127.0.0.1:15555
 rchrome adb <tc地址> -- shell getprop ro.product.model   # 单次
 ```
 
-**设备模式（远程 `--adb`）怎么工作**：远程 serve 对每台 USB 手机执行一次 `adb tcpip 5555`（重启前一直有效），再 `adb forward tcp:15555 tcp:5555` 把手机自己的 adbd 经 USB 映射出来并放进隧道；本机 `rchrome adb` 查到这些端口后由**本机**的 adb server `adb connect 127.0.0.1:15555`。隧道里只有一条常驻连接，一条 adb 命令只付 1 次往返；本机和远程的 adb 版本不用一致；scrcpy 直接 `-s` 用，不需要额外通道。手机第一次会弹「允许 USB 调试」（这是本机的 adb 密钥第一次出现），勾选「总是允许」。多台手机依次用 15555、15556…，最多 5 台，热插拔每 10 秒扫一次。
+**设备模式（远程 serve 默认开，找不到 adb 自动跳过）怎么工作**：远程 serve 对每台 USB 手机执行一次 `adb tcpip 5555`（重启前一直有效），再 `adb forward tcp:15555 tcp:5555` 把手机自己的 adbd 经 USB 映射出来并放进隧道；本机 `rchrome adb` 查到这些端口后由**本机**的 adb server `adb connect 127.0.0.1:15555`。隧道里只有一条常驻连接，一条 adb 命令只付 1 次往返；本机和远程的 adb 版本不用一致；scrcpy 直接 `-s` 用，不需要额外通道。手机第一次会弹「允许 USB 调试」（这是本机的 adb 密钥第一次出现），勾选「总是允许」。多台手机依次用 15555、15556…，最多 5 台，热插拔每 10 秒扫一次。
 
 注意 `adb tcpip` 会让手机的 adbd 同时监听它自己 Wi-Fi 上的 5555，手机在不可信网络时请注意；重启手机即恢复仅 USB。
 
@@ -115,8 +115,8 @@ rchrome connect tc… --backend safari        # 本机
 ## 子命令
 
 ```
-rchrome serve     [--attach] [--adb] [--tcp 5037] [--no-chrome] [--port 9222] [--headless] [--no-launch] [--keep-chrome] [--allow nodekey:…] [--safari] [--key new]
-rchrome adb       [tc地址] [--mode auto|device|server] [-- adb参数]  本机 adb 识别远程手机（远程 serve --adb 最快）
+rchrome serve     [--attach] [--no-adb] [--tcp 5037] [--no-chrome] [--port 9222] [--headless] [--no-launch] [--keep-chrome] [--allow nodekey:…] [--safari] [--key new]
+rchrome adb       [tc地址] [--mode auto|device|server] [-- adb参数]  本机 adb 识别远程手机（远程 serve 默认暴露的设备端口最快）
 rchrome connect   <tc地址> [--name N] [--label 备注] [--backend devtools|playwright|both|safari] [--scope user|project|local] [--no-register]
 rchrome list                                   已连接的远程主机
 rchrome forward   [tc地址] [--local-port 9222]  纯端口转发，给 Playwright 脚本 connectOverCDP 用

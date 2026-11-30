@@ -48,10 +48,10 @@ const (
 
 const usageText = `rchrome — 一条命令让本机 Claude Code 操控远程主机的 Chrome
 
-  远程主机   rchrome serve [--safari]                 启动 Chrome 并打出地址（tc…）
+  远程主机   rchrome serve [--safari]                 启动 Chrome、放行插着的手机（有 adb 即可），打出地址（tc…）
   本机       rchrome connect <地址> [--name N --label 备注]   连通并注册到 Claude Code
   查看       rchrome list                              已连接的远程主机
-  远程 adb   远程 rchrome serve --adb（--no-chrome 可不带浏览器）；本机 rchrome adb <地址> [-- devices]，本机自己的 adb 直连手机
+  远程 adb   远程 rchrome serve 默认就带手机（--no-chrome 不带浏览器，--no-adb 不带手机）；本机 rchrome adb <地址> [-- devices]，本机自己的 adb 直连手机
   其它       rchrome forward <地址> | doctor | keygen | version
   全局参数   --verbose（打印隧道日志） --stable-key（用 ~/.rchrome/client.key.json 的持久身份，配合远程 serve --allow；同一身份同时只能一个进程在连）
   排障       rchrome doctor <地址>  ping 远程 serve 并探测 9222 / 5037 / 27183 是否放行
@@ -270,8 +270,9 @@ func runServe(args []string, verbose bool) (int, error) {
 	var tcp multiFlag
 	fs.Var(&tcp, "tcp", "额外暴露一个 TCP 端口，可多次。形式 <端口> 或 <隧道端口>:<主机>:<目标端口>，如 --tcp 5037（本机 adb server）、--tcp 5555:192.168.1.50:5555（局域网里某台 Android 的无线调试）")
 	noChrome := fs.Bool("no-chrome", false, "只暴露 --tcp 端口，不碰 Chrome")
-	adbExpose := fs.Bool("adb", false, "把插在这台机器上的 Android 手机暴露给本机（设备直连：每台手机 adb tcpip 5555 后映射到 15555+；同时暴露 5037）。本机 rchrome adb <地址> 自动识别")
-	adbPath := fs.String("adb-path", "", "--adb 用的 adb 路径（默认 PATH 或常见 SDK 目录）")
+	adbExpose := fs.Bool("adb", false, "强制暴露插在这台机器上的 Android 手机，找不到 adb 时报错。默认就是自动开：机器上找得到 adb 就暴露（设备直连：每台手机 adb tcpip 5555 后映射到 15555+，同时暴露 5037），找不到就跳过。本机 rchrome adb <地址> 自动识别")
+	noADB := fs.Bool("no-adb", false, "不暴露手机 / adb")
+	adbPath := fs.String("adb-path", "", "adb 路径（默认 PATH 或常见 SDK 目录）")
 	attach := fs.Bool("attach", false, "不新开 profile：接管这台机器上正在运行、已登录的 Chrome（需先在它的 chrome://inspect/#remote-debugging 勾选 Allow remote debugging，Chrome 144+）；--profile 可指定 user-data-dir")
 	jsonOut := fs.Bool("json", false, "机器可读输出")
 	var allow multiFlag
@@ -310,11 +311,19 @@ func runServe(args []string, verbose bool) (int, error) {
 		extraDesc = append(extraDesc, fmt.Sprintf("%d → %s", tp, target))
 	}
 	var exposer *adbExposer
-	if *adbExpose {
-		adbBin, err := findADB(*adbPath)
-		if err != nil {
+	var adbSkipped string
+	if *adbExpose && *noADB {
+		return codeGeneric, errors.New("--adb 和 --no-adb 不能同时用 / mutually exclusive")
+	}
+	if adbBin, err := findADB(*adbPath); *noADB {
+		// 用户明确不要手机
+	} else if err != nil {
+		if *adbExpose {
 			return codeGeneric, err
 		}
+		adbSkipped = err.Error()
+		logf("adb: %v（跳过手机暴露）", err)
+	} else {
 		if _, ok := extra[adbServerPort]; !ok {
 			extra[adbServerPort] = tcpHandler(fmt.Sprintf("127.0.0.1:%d", adbServerPort), logf)
 			extraDesc = append(extraDesc, fmt.Sprintf("%d → adb server", adbServerPort))
@@ -328,7 +337,7 @@ func runServe(args []string, verbose bool) (int, error) {
 		exposer = &adbExposer{adb: adbBin, logf: logf}
 	}
 	if *noChrome && len(extra) == 0 {
-		return codeGeneric, errors.New("--no-chrome 需要至少一个 --tcp 或 --adb / --no-chrome needs --tcp or --adb")
+		return codeGeneric, errors.New("--no-chrome 需要至少一个 --tcp，或者这台机器上有 adb（现在没找到）/ --no-chrome needs --tcp or a usable adb")
 	}
 	if *attach {
 		a, err := chrome.FindAttach(*profile)
@@ -506,6 +515,9 @@ func runServe(args []string, verbose bool) (int, error) {
 		}
 		for _, d := range extraDesc {
 			fmt.Printf("🐈 额外端口   %s\n", d)
+		}
+		if adbSkipped != "" {
+			fmt.Printf("🐈 手机       未暴露：没找到 adb（装 Android platform-tools 后重开 serve，或 --adb-path 指定；不想看到这行加 --no-adb）\n")
 		}
 		if exposer != nil && !*noChrome {
 			connectCmd += "\n   rchrome adb " + srv.Addr + "        # 手机"

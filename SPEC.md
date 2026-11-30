@@ -221,8 +221,8 @@ Claude Code 实际调用的命令，用户一般不直接敲。
 
 本机识别远程手机，两种模式，默认 `auto`（远程暴露了设备端口就 device，否则 server）。
 
-**device 模式**（远程 `serve --adb`，v0.4）：
-- 远程：`adbExposer` 每 10 秒 `adb devices`，对每台 USB 手机（serial 不含 `:`、状态 device）保证 `service.adb.tcp.port == 5555`（否则 `adb -s S tcpip 5555`，等 adbd 重启）并 `adb -s S forward tcp:P tcp:5555`，P 从 15555 起按空位分配，最多 5 台；`--adb` 同时把 5037 和 15555–15559 放进隧道。拔出的手机 adb 自己会删 forward。
+**device 模式**（远程 `serve` 默认开启，v0.4.1 起；找不到 adb 时自动跳过并在横幅提示，`--adb` 强制、`--no-adb` 关闭）：
+- 远程：`adbExposer` 每 10 秒 `adb devices`，对每台 USB 手机（serial 不含 `:`、状态 device）保证 `service.adb.tcp.port == 5555`（否则 `adb -s S tcpip 5555`，等 adbd 重启）并 `adb -s S forward tcp:P tcp:5555`，P 从 15555 起按空位分配，最多 5 台；开启时同时把 5037 和 15555–15559 放进隧道。拔出的手机 adb 自己会删 forward。
 - 本机：经隧道对远程 adb server 发 `host:list-forward`（一次连接一次查询，兼做可达性检查），取出 `<serial> tcp:1555x tcp:5555` 行；每台手机本机监听同号端口（占用则随机）→ 远程 P，并对该端口 `Prewarm(1)`；本机**自己的** adb server `adb connect 127.0.0.1:P`；轮询 `adb devices` 最多 90 秒等授权（unauthorized 时提示去手机上点允许）；退出时 `adb disconnect`。子进程环境里去掉 `ADB_SERVER_SOCKET`。单次模式只有一台手机时自动加 `-s`。
 - 效果：隧道里只有一条常驻的 adbd 协议连接，一条命令 1 个往返（A_OPEN/A_OKAY）；本机与远程 adb 版本无关；scrcpy 直接 `-s 127.0.0.1:P`。
 - 代价：手机第一次要授权本机的 adb 密钥；`adb tcpip` 使手机 adbd 同时监听自己 Wi-Fi 的 5555（重启恢复）。
