@@ -166,7 +166,8 @@ $ rchrome connect tcomFwWCCcjS5nKNqAod034nWoJZW0LZqDhhC8U_dKdnDRYQ8uNGFpGQEu
 | `--headless` | false | 以 `--headless=new` 启动 Chrome |
 | `--key new` | 使用持久密钥 | 本次用一次性密钥（地址一次性） |
 | `--safari` | false | macOS 专用。不启动 Chrome；每个隧道连接拉起一个 `/usr/bin/safaridriver --mcp` 进程并桥接其 stdio。与 `--port` / `--profile` / `--chrome` / `--headless` 互斥 |
-| `--tcp <spec>` | 无 | 额外暴露 TCP 端口，可多次：`5037` 表示远程 127.0.0.1:5037；`5555:192.168.1.50:5555` 表示隧道端口 5555 → 远程局域网某主机。9222 / 4445 保留。处理函数就是拨目标再双向拷贝 |
+| `--xcode` / `--no-xcode` | 自动 | macOS 上 `xcrun --find mcpbridge` 成功（Xcode 26.3+）就在隧道端口 **4446** 暴露 Xcode 自带的 MCP：每个连接拉起一个 `xcrun mcpbridge`，stdio 桥接，允许并发（与 safaridriver 共用 `stdioMCPHandler`）。找不到则横幅提示并跳过；`--xcode` 强制（找不到报错），`--no-xcode` 关闭 |
+| `--tcp <spec>` | 无 | 额外暴露 TCP 端口，可多次：`5037` 表示远程 127.0.0.1:5037；`5555:192.168.1.50:5555` 表示隧道端口 5555 → 远程局域网某主机。9222 / 4445 / 4446 保留。处理函数就是拨目标再双向拷贝 |
 | `--no-chrome` | false | 只暴露 `--tcp` 端口，不启动也不检查 Chrome |
 | `--attach` | true（默认行为） | 接管这台机器上正在运行、已登录的 Chrome（见 §4.1.1）。保留兼容，与 `--new` 系列互斥 |
 
@@ -194,10 +195,10 @@ $ rchrome connect tcomFwWCCcjS5nKNqAod034nWoJZW0LZqDhhC8U_dKdnDRYQ8uNGFpGQEu
 
 | flag | 默认 | 说明 |
 |---|---|---|
-| `--backend` | `devtools` | `devtools` = chrome-devtools-mcp；`playwright` = @playwright/mcp（也是连 CDP，**仅 Chromium 系**）；`both` = 两个都注册；`safari` = 对应远程的 `serve --safari`。Chrome MCP 与 Playwright 都可以，默认 devtools。附录 C 的 `playwright-server` 为隐藏选项 |
+| `--backend` | `devtools` | `devtools` = chrome-devtools-mcp；`playwright` = @playwright/mcp（也是连 CDP，**仅 Chromium 系**）；`both` = 两个都注册；`safari` = 对应远程的 `serve --safari`；`xcode` = 远程 Mac 的 Xcode MCP（4446）。浏览器后端连通后会额外拨 4446 做一次 MCP `initialize` 探测，通了就把 `<name>-xcode`（`remote-chrome` → `remote-xcode`）也注册上，connect 一次浏览器和 Xcode 一起进 Claude。Chrome MCP 与 Playwright 都可以，默认 devtools。附录 C 的 `playwright-server` 为隐藏选项 |
 | `--name` | `remote-chrome` | 注册进 Claude Code 的 MCP 名称，也是工具前缀（`win-office__take_screenshot`）。多台远程主机靠它区分；`--backend safari` 时默认 `remote-safari` |
 | `--label` | 同 `--name` | 备注名，注入握手说明给 Claude 看（如「办公室的 Windows」） |
-| `--remote-port` | 9222 / 4445 | 一般不用动；附录 C 的 playwright-server 路线用它指到 3000 |
+| `--remote-port` | 9222 / 4445 / 4446 | 一般不用动；附录 C 的 playwright-server 路线用它指到 3000 |
 | `--scope` | `user` | 传给 `claude mcp add -s` |
 | `--no-register` | false | 不动 Claude Code，只打印可粘贴的 JSON 配置（给 Cursor、Codex 等其他客户端） |
 | `--local-port` | 9222 | 本机监听端口；被占用时自动换空闲端口并提示 |
@@ -215,7 +216,7 @@ Claude Code 实际调用的命令，用户一般不直接敲。
 1. `addr` 省略时读 `~/.rchrome/connect.json`。
 2. **懒连接**：先起本机监听 `127.0.0.1:<local_port>`（被占用就换空闲端口），立刻启动子进程（§5.5），不等远端。隧道在第一个 accept 到的连接时才 `client.DialTCPPort(ctx, remotePort)` → 双向 `io.Copy`。这样远程 `serve` 没开时工具照样注册成功，错误推迟到调用时刻（§5.9）。
 3. **stdin / stdout 原样透传给子进程**，rchrome 自己的任何输出只能写 stderr 或日志文件，否则会污染 MCP 的 JSON-RPC 流。唯一例外是 §5.5.1 的握手改写。
-4. `--backend safari`：没有子进程。拨远端 4445，把自己的 stdin/stdout 与隧道连接双向拷贝；同样做 §5.5.1 的握手改写。
+4. `--backend safari` / `xcode`：没有子进程。拨远端 4445 / 4446，把自己的 stdin/stdout 与隧道连接双向拷贝（`runMCPStdio`）；同样做 §5.5.1 的握手改写，xcode 的注入说明写明这是远程 Mac 的 Xcode、能做什么、路径是远程路径、Xcode 要保持打开。
 5. 子进程退出（或 Safari 隧道连接断开）→ 关监听、关 Client → 以子进程的退出码退出。收到 SIGINT / SIGTERM → 转发给子进程，等待最多 5 秒后强杀。
 
 ### 4.2.1 `rchrome adb [addr] [--mode auto|device|server] [-- adb 参数]`
@@ -238,7 +239,7 @@ Claude Code 实际调用的命令，用户一般不直接敲。
 
 ### 4.3.1 `rchrome doctor [tc地址...]`
 
-不带地址：检查本机 Chrome / safaridriver / Node / Claude CLI / 配置目录，并 ping 所有已保存连接。带地址：ping 该地址（判断远程 serve 是否在跑，退出码 3 表示连不上），然后隔着隧道探测 9222 / 5037 / 27183 三个端口，每个端口三种结论：
+不带地址：检查本机 Chrome / safaridriver / Node / Claude CLI / 配置目录，并 ping 所有已保存连接。带地址：ping 该地址（判断远程 serve 是否在跑，退出码 3 表示连不上），然后隔着隧道探测 9222 / 4446 / 5037 / 15555 四个端口，每个端口三种结论：
 
 | 结论 | 判定方式 | 含义 |
 |---|---|---|

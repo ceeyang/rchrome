@@ -2,7 +2,7 @@
 
 一条命令，让本机的 Claude Code 直接操控远程主机上的 Chrome（或 Safari）。
 
-**English TL;DR** — Drive a Chrome running on another machine from your local Claude Code with two commands: `rchrome serve` on the remote box, `rchrome connect <addr>` locally. No accounts, no public IP, no port forwarding, no root. Chrome's DevTools Protocol over [tailcat](https://github.com/tailscale/tailcat) (Tailscale's open-source data plane: WireGuard + NAT traversal + relay fallback) embedded in a single Go binary. Safari via Apple's `safaridriver --mcp`. Design in [SPEC.md](SPEC.md).
+**English TL;DR** — Drive a Chrome running on another machine from your local Claude Code with two commands: `rchrome serve` on the remote box, `rchrome connect <addr>` locally. No accounts, no public IP, no port forwarding, no root. Chrome's DevTools Protocol over [tailcat](https://github.com/tailscale/tailcat) (Tailscale's open-source data plane: WireGuard + NAT traversal + relay fallback) embedded in a single Go binary. Safari via Apple's `safaridriver --mcp`; a remote Mac's Xcode (build, simulators, device interaction) via Xcode's own `xcrun mcpbridge`; Android phones plugged into the remote box via adb. Design in [SPEC.md](SPEC.md).
 
 ## 安装（一行，不需要 Git / Go / 编译）
 
@@ -97,6 +97,20 @@ rchrome adb <tc地址> -- shell getprop ro.product.model   # 单次
 
 要直连局域网里某台开了无线调试的 Android（远程电脑只做跳板）：远程 `rchrome serve --no-chrome --tcp 5555:192.168.1.50:5555`，本机 `rchrome forward <地址> --remote-port 5555 --local-port 5555` 后 `adb connect 127.0.0.1:5555`。
 
+## 远程 Mac 的 Xcode 和模拟器
+
+远程是装了 Xcode 26.3+ 的 Mac 时，`rchrome serve` 会自动把 Xcode 自带的 MCP（`xcrun mcpbridge`）放进隧道（端口 4446），本机 `rchrome connect <地址>` 连浏览器时会探测到它，顺带多注册一个 `remote-xcode`。新会话里 Claude 就能对那台 Mac 的 Xcode 下手：打开 / 新建工程、列 scheme 和运行目标、构建、运行到模拟器或真机、跑测试、渲染预览、在模拟器上点按滑动并截图、读构建日志和控制台、搜 Apple 文档（Xcode 27.1 实测 54 个工具）。
+
+```bash
+rchrome serve                                 # 远程 Mac，Xcode 保持打开
+rchrome connect tc…                           # 本机：浏览器 + Xcode 一起注册
+rchrome connect tc… --backend xcode           # 只要 Xcode
+```
+
+- Xcode 要在远程 Mac 上处于打开状态，mcpbridge 连的是正在运行的那个 Xcode；工程路径都是远程路径。
+- 不想暴露 Xcode 加 `--no-xcode`；没装 Xcode 的 Mac 横幅会提示一行然后跳过。
+- 这组工具能改工程文件、跑代码，拿到地址的人等于能操作那台 Mac 上的 Xcode，建议配 `--allow`。
+
 ## Claude 怎么认出它、怎么区分多台机器
 
 - `--name` 是 MCP 名称，也是工具前缀：`win-office__take_screenshot`、`mac-home__navigate_page`。
@@ -112,6 +126,7 @@ rchrome adb <tc地址> -- shell getprop ro.product.model   # 单次
 | `playwright` | 微软 @playwright/mcp（`--cdp-endpoint`） | Chrome / Edge / Chromium |
 | `both` | 两个都注册（`<name>` 与 `<name>-pw`） | 想两套工具集都要 |
 | `safari` | 直通远程 Mac 的 `safaridriver --mcp` | 远程只有 Safari（27+） |
+| `xcode` | 直通远程 Mac 的 `xcrun mcpbridge`（Xcode 26.3+ 自带 MCP） | 连浏览器时自动顺带注册，单独用时 `--backend xcode` |
 
 Playwright 连不上真 Safari（它的 webkit 是自带内核），所以 Safari 走 Apple 自己的 MCP：
 
@@ -123,9 +138,9 @@ rchrome connect tc… --backend safari        # 本机
 ## 子命令
 
 ```
-rchrome serve     [--new] [--no-adb] [--tcp 5037] [--no-chrome] [--port 9222] [--headless] [--no-launch] [--keep-chrome] [--allow nodekey:…] [--safari] [--key new]
+rchrome serve     [--new] [--no-adb] [--no-xcode] [--tcp 5037] [--no-chrome] [--port 9222] [--headless] [--no-launch] [--keep-chrome] [--allow nodekey:…] [--safari] [--key new]
 rchrome adb       [tc地址] [--mode auto|device|server] [-- adb参数]  本机 adb 识别远程手机（远程 serve 默认暴露的设备端口最快）
-rchrome connect   <tc地址> [--name N] [--label 备注] [--backend devtools|playwright|both|safari] [--scope user|project|local] [--no-register]
+rchrome connect   <tc地址> [--name N] [--label 备注] [--backend devtools|playwright|both|safari|xcode] [--scope user|project|local] [--no-register]
 rchrome list                                   已连接的远程主机
 rchrome forward   [tc地址] [--local-port 9222]  纯端口转发，给 Playwright 脚本 connectOverCDP 用
 rchrome doctor                                 检查 Chrome / Node / claude CLI / 各远程是否可达

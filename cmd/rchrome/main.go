@@ -41,8 +41,10 @@ var (
 const (
 	defaultPort       = 9222
 	safariPort        = 4445
+	xcodePort         = 4446 // Xcode MCP（xcrun mcpbridge）的 stdio 桥接端口
 	defaultName       = "remote-chrome"
 	defaultSafariName = "remote-safari"
+	defaultXcodeName  = "remote-xcode"
 	repoURL           = "https://github.com/ceeyang/rchrome"
 )
 
@@ -52,9 +54,10 @@ const usageText = `rchrome — 一条命令让本机 Claude Code 操控远程主
   本机       rchrome connect <地址> [--name N --label 备注]   连通并注册到 Claude Code
   查看       rchrome list                              已连接的远程主机
   远程 adb   远程 rchrome serve 默认就带手机（--no-chrome 不带浏览器，--no-adb 不带手机）；本机 rchrome adb <地址> [-- devices]，本机自己的 adb 直连手机
+  远程 Xcode 远程 Mac 装了 Xcode 26.3+ 就自动放行它的 MCP（构建 / 模拟器 / 真机 / 截图 / 测试，--no-xcode 关）；本机 rchrome connect 时自动多注册一个 remote-xcode
   其它       rchrome forward <地址> | doctor | keygen | version
   全局参数   --verbose（打印隧道日志） --stable-key（用 ~/.rchrome/client.key.json 的持久身份，配合远程 serve --allow；同一身份同时只能一个进程在连）
-  排障       rchrome doctor <地址>  ping 远程 serve 并探测 9222 / 5037 / 27183 是否放行
+  排障       rchrome doctor <地址>  ping 远程 serve 并探测 9222 / 4446 / 5037 / 15555 是否放行
 
 多台远程主机：各自 connect 一次，用 --name 区分（工具前缀），--label 写备注给 Claude 看。
 子命令后加 --help 看全部参数。  ` + repoURL + `
@@ -251,6 +254,24 @@ func buildInstructions(name, label, desc string) string {
 		name, label, desc, label, name, label, desc, label)
 }
 
+// buildXcodeInstructions is the initialize-time note for the Xcode MCP.
+func buildXcodeInstructions(name, label, desc string) string {
+	if label == "" {
+		label = name
+	}
+	if desc == "" {
+		desc = "远程 Mac"
+	}
+	return fmt.Sprintf(
+		"这组工具（前缀 %s）操作的是远程 Mac「%s」（%s）上正在运行的 Xcode，经 rchrome 隧道转发到那台机器的 xcrun mcpbridge，不是本机的 Xcode。"+
+			"能做的事：打开 / 新建工程，列 scheme 和运行目标（模拟器、真机），构建、运行、跑测试、渲染预览，在模拟器或真机上点按、滑动、输入并截图（DeviceInteraction* 系列），读构建日志和控制台输出，搜 Apple 文档。"+
+			"用户提到「%s」、「远程 Mac」、「那台 Mac 的 Xcode / 模拟器」时用这组工具；用户要操作本机 Xcode 时不要用。工程路径都是远程 Mac 上的路径。"+
+			"如果工具报 remote rchrome serve is not running，意思是远程 Mac 上的 rchrome serve 没在运行，请原话告诉用户去那台 Mac 执行 rchrome serve，不要自己重试很多次；如果 mcpbridge 报连不上 Xcode，请告诉用户在远程 Mac 上把 Xcode 打开。\n"+
+			"These tools (prefix %s) drive Xcode on the REMOTE Mac %q (%s) via rchrome → xcrun mcpbridge, not the local Xcode: open/create projects, list schemes and run destinations (simulators, devices), build, run, test, render previews, interact with a simulator/device and take screenshots (DeviceInteraction*), read build logs and console output, search Apple docs. "+
+			"Paths are remote paths. 'remote rchrome serve is not running' means the remote side is down: tell the user to run `rchrome serve` there. If mcpbridge cannot reach Xcode, ask the user to open Xcode on that Mac.",
+		name, label, desc, label, name, label, desc)
+}
+
 // ---------------------------------------------------------------- serve
 
 // chromeMajor parses "136.0.7103.114" → 136; 0 when unknown.
@@ -284,6 +305,8 @@ func runServe(args []string, verbose bool) (int, error) {
 	adbExpose := fs.Bool("adb", false, "强制暴露插在这台机器上的 Android 手机，找不到 adb 时报错。默认就是自动开：机器上找得到 adb 就暴露（设备直连：每台手机 adb tcpip 5555 后映射到 15555+，同时暴露 5037），找不到就跳过。本机 rchrome adb <地址> 自动识别")
 	noADB := fs.Bool("no-adb", false, "不暴露手机 / adb")
 	adbPath := fs.String("adb-path", "", "adb 路径（默认 PATH 或常见 SDK 目录）")
+	xcodeExpose := fs.Bool("xcode", false, "强制暴露这台 Mac 的 Xcode MCP（xcrun mcpbridge：开工程、构建、运行到模拟器 / 真机、点按截图、测试、预览），找不到时报错。默认自动：macOS 上装了 Xcode 26.3+ 就开。Xcode 要保持打开")
+	noXcode := fs.Bool("no-xcode", false, "不暴露 Xcode")
 	attach := fs.Bool("attach", false, "（默认行为，保留兼容）接管这台机器上正在运行、已登录的 Chrome：需在它的 chrome://inspect/#remote-debugging 勾选 Allow remote debugging（Chrome 144+），勾完立刻生效，不用重开 serve")
 	jsonOut := fs.Bool("json", false, "机器可读输出")
 	var allow multiFlag
@@ -327,7 +350,7 @@ func runServe(args []string, verbose bool) (int, error) {
 		if err != nil {
 			return codeGeneric, err
 		}
-		if tp == uint16(defaultPort) || tp == safariPort {
+		if tp == uint16(defaultPort) || tp == safariPort || tp == xcodePort {
 			return codeGeneric, fmt.Errorf("--tcp %s：%d 是 rchrome 保留端口 / reserved port", spec, tp)
 		}
 		extra[tp] = tcpHandler(target, logf)
@@ -358,6 +381,24 @@ func runServe(args []string, verbose bool) (int, error) {
 		}
 		extraDesc = append(extraDesc, fmt.Sprintf("%d-%d → 手机 adbd（设备直连）", adbDevPortBase, adbDevPortBase+adbDevPortMax-1))
 		exposer = &adbExposer{adb: adbBin, logf: logf}
+	}
+	var xcodeDesc, xcodeSkipped string // xcodeDesc non-empty: Xcode MCP exposed on xcodePort
+	if *xcodeExpose && *noXcode {
+		return codeGeneric, errors.New("--xcode 和 --no-xcode 不能同时用 / mutually exclusive")
+	}
+	if !*noXcode {
+		ver, err := checkXcodeMCP()
+		switch {
+		case err == nil:
+			xcodeDesc = ver
+			extra[xcodePort] = stdioMCPHandler("mcpbridge", []string{"xcrun", "mcpbridge"}, false, logf, logw)
+			extraDesc = append(extraDesc, fmt.Sprintf("%d → %s 的 MCP（xcrun mcpbridge；Xcode 要保持打开）", xcodePort, ver))
+		case *xcodeExpose:
+			return codeGeneric, err
+		default:
+			xcodeSkipped = err.Error()
+			logf("xcode: %v（跳过）", err)
+		}
 	}
 	if *noChrome && len(extra) == 0 {
 		return codeGeneric, errors.New("--no-chrome 需要至少一个 --tcp，或者这台机器上有 adb（现在没找到）/ --no-chrome needs --tcp or a usable adb")
@@ -398,7 +439,7 @@ func runServe(args []string, verbose bool) (int, error) {
 		}
 		tunnelPort = safariPort
 		browserDesc = sv
-		handler = safariHandler(logf, logw)
+		handler = stdioMCPHandler("safaridriver", []string{"/usr/bin/safaridriver", "--mcp"}, true, logf, logw)
 	} else {
 		if !*noLaunch {
 			exe := *chromePath
@@ -511,8 +552,14 @@ func runServe(args []string, verbose bool) (int, error) {
 	}
 	if *noChrome {
 		connectCmd = ""
+		if _, ok := extra[xcodePort]; ok {
+			connectCmd = "rchrome connect " + srv.Addr + " --backend xcode"
+		}
 		if _, ok := extra[5037]; ok {
-			connectCmd = "rchrome adb " + srv.Addr
+			if connectCmd != "" {
+				connectCmd += "\n" + "   "
+			}
+			connectCmd += "rchrome adb " + srv.Addr
 		}
 		if connectCmd == "" {
 			for p := range extra {
@@ -524,7 +571,7 @@ func runServe(args []string, verbose bool) (int, error) {
 	if *jsonOut {
 		out := map[string]any{
 			"addr": srv.Addr, "os": runtime.GOOS, "relay": srv.RegionName, "persistent": *keyMode != "new",
-			"connect": connectCmd, "tcp_ports": tcpPorts, "adb": exposer != nil,
+			"connect": connectCmd, "tcp_ports": tcpPorts, "adb": exposer != nil, "xcode": xcodeDesc != "",
 		}
 		if !*noChrome {
 			out["port"] = tunnelPort
@@ -559,6 +606,12 @@ func runServe(args []string, verbose bool) (int, error) {
 		}
 		if adbSkipped != "" {
 			fmt.Printf("🐈 手机       未暴露：没找到 adb（装 Android platform-tools 后重开 serve，或 --adb-path 指定；不想看到这行加 --no-adb）\n")
+		}
+		if xcodeSkipped != "" && runtime.GOOS == "darwin" {
+			fmt.Printf("🐈 Xcode      未暴露：%s（不想看到这行加 --no-xcode）\n", xcodeSkipped)
+		}
+		if xcodeDesc != "" && !*noChrome {
+			connectCmd += "        # 浏览器 + Xcode 一起注册"
 		}
 		if exposer != nil && !*noChrome {
 			connectCmd += "\n   rchrome adb " + srv.Addr + "        # 手机"
@@ -665,19 +718,41 @@ func checkSafaridriver() (string, error) {
 	return ver + "   --mcp 可用", nil
 }
 
-// safariHandler bridges one tunnel connection to one `safaridriver --mcp`
-// process. safaridriver supports a single session, so a second concurrent
-// connection is answered with a JSON-RPC error and closed.
-func safariHandler(logf tunnel.Logf, logw io.Writer) func(net.Conn, string) {
+// checkXcodeMCP reports the installed Xcode ("Xcode 27.1") when `xcrun
+// mcpbridge`, Xcode's own stdio MCP bridge (Xcode 26.3+), is available.
+func checkXcodeMCP() (string, error) {
+	if runtime.GOOS != "darwin" {
+		return "", errors.New("Xcode 只有 macOS 有 / macOS only")
+	}
+	if out, err := exec.Command("xcrun", "--find", "mcpbridge").CombinedOutput(); err != nil {
+		return "", fmt.Errorf("没找到 xcrun mcpbridge（需要 Xcode 26.3+，且 xcode-select 指向它）/ xcrun mcpbridge not found: %s", strings.TrimSpace(string(out)))
+	}
+	ver := "Xcode"
+	if out, err := exec.Command("xcodebuild", "-version").Output(); err == nil {
+		if first, _, _ := strings.Cut(string(out), "\n"); strings.HasPrefix(first, "Xcode") {
+			ver = strings.TrimSpace(first)
+		}
+	}
+	return ver, nil
+}
+
+// stdioMCPHandler bridges one tunnel connection to one freshly spawned stdio
+// MCP process (`safaridriver --mcp`, `xcrun mcpbridge`…): the connection is
+// its stdin/stdout, and the process ends with the connection. With single set
+// only one session at a time is allowed (safaridriver supports one); a second
+// concurrent connection is answered with a JSON-RPC error and closed.
+func stdioMCPHandler(name string, argv []string, single bool, logf tunnel.Logf, logw io.Writer) func(net.Conn, string) {
 	var busy atomic.Bool
 	return func(c net.Conn, peer string) {
 		defer c.Close()
-		if !busy.CompareAndSwap(false, true) {
-			_, _ = io.WriteString(c, `{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"safaridriver 已被另一个会话占用，请先关掉其它会话 / safaridriver is busy with another session"}}`+"\n")
-			return
+		if single {
+			if !busy.CompareAndSwap(false, true) {
+				_, _ = io.WriteString(c, `{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"`+name+` 已被另一个会话占用，请先关掉其它会话 / `+name+` is busy with another session"}}`+"\n")
+				return
+			}
+			defer busy.Store(false)
 		}
-		defer busy.Store(false)
-		cmd := exec.Command("/usr/bin/safaridriver", "--mcp")
+		cmd := exec.Command(argv[0], argv[1:]...)
 		cmd.Stderr = logw
 		stdin, err := cmd.StdinPipe()
 		if err != nil {
@@ -688,11 +763,11 @@ func safariHandler(logf tunnel.Logf, logw io.Writer) func(net.Conn, string) {
 			return
 		}
 		if err := cmd.Start(); err != nil {
-			logf("safaridriver start: %v", err)
-			_, _ = io.WriteString(c, `{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"safaridriver 启动失败 / failed to start safaridriver: `+err.Error()+`"}}`+"\n")
+			logf("%s start: %v", name, err)
+			_, _ = io.WriteString(c, `{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"`+name+` 启动失败 / failed to start `+name+`: `+err.Error()+`"}}`+"\n")
 			return
 		}
-		logf("safaridriver pid %d for %s", cmd.Process.Pid, peer)
+		logf("%s pid %d for %s", name, cmd.Process.Pid, peer)
 		go func() {
 			_, _ = io.Copy(stdin, c)
 			_ = stdin.Close()
@@ -701,7 +776,7 @@ func safariHandler(logf tunnel.Logf, logw io.Writer) func(net.Conn, string) {
 		_, _ = io.Copy(c, stdout)
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
-		logf("safaridriver session for %s ended", peer)
+		logf("%s session for %s ended", name, peer)
 	}
 }
 
@@ -709,7 +784,7 @@ func safariHandler(logf tunnel.Logf, logw io.Writer) func(net.Conn, string) {
 
 func validBackend(b string) bool {
 	switch b {
-	case "devtools", "playwright", "both", "safari", "playwright-server":
+	case "devtools", "playwright", "both", "safari", "xcode", "playwright-server":
 		return true
 	}
 	return false
@@ -739,7 +814,7 @@ func runConnect(args []string, verbose bool) (int, error) {
 		fmt.Fprint(fs.Output(), "用法: rchrome connect <tc地址> [flags]\n在本机运行：验证能连上远程主机，并把它注册成 Claude Code 的一个 MCP 服务器。\n")
 		fs.PrintDefaults()
 	}
-	backend := fs.String("backend", "devtools", "devtools | playwright | both | safari（远程用 serve --safari 时）")
+	backend := fs.String("backend", "devtools", "devtools | playwright | both | safari（远程用 serve --safari 时）| xcode（只注册远程 Mac 的 Xcode；浏览器后端连上时会自动顺带注册 Xcode）")
 	name := fs.String("name", "", "MCP 名称，也是工具前缀（默认 remote-chrome / remote-safari）；多台远程主机用不同名字区分")
 	label := fs.String("label", "", "备注名，注入给 Claude 看（如「办公室的 Windows」）；默认同 --name")
 	scope := fs.String("scope", "user", "claude mcp add -s 的作用域：user | project | local")
@@ -759,9 +834,9 @@ func runConnect(args []string, verbose bool) (int, error) {
 	}
 	addr := strings.TrimSpace(pos[0])
 	if !validBackend(*backend) {
-		return codeGeneric, fmt.Errorf("未知后端 %q（devtools | playwright | both | safari）", *backend)
+		return codeGeneric, fmt.Errorf("未知后端 %q（devtools | playwright | both | safari | xcode）", *backend)
 	}
-	if *backend != "safari" && *backend != "playwright-server" {
+	if *backend != "safari" && *backend != "xcode" && *backend != "playwright-server" {
 		if _, err := mcp.NpxPath(); err != nil {
 			return codeNoNode, err
 		}
@@ -771,11 +846,17 @@ func runConnect(args []string, verbose bool) (int, error) {
 		if *backend == "safari" {
 			*remotePort = safariPort
 		}
+		if *backend == "xcode" {
+			*remotePort = xcodePort
+		}
 	}
 	if *name == "" {
 		*name = defaultName
 		if *backend == "safari" {
 			*name = defaultSafariName
+		}
+		if *backend == "xcode" {
+			*name = defaultXcodeName
 		}
 	}
 	if !config.ValidName(*name) {
@@ -809,6 +890,9 @@ func runConnect(args []string, verbose bool) (int, error) {
 	if *backend == "safari" {
 		browser, err = safariProbe(conn)
 		osName = "macOS"
+	} else if *backend == "xcode" {
+		browser, err = xcodeProbe(conn)
+		osName = "macOS"
 	} else {
 		var v *chrome.Version
 		v, err = chrome.VersionOverConn(conn, fmt.Sprintf("127.0.0.1:%d", *remotePort))
@@ -818,7 +902,7 @@ func runConnect(args []string, verbose bool) (int, error) {
 	}
 	_ = conn.Close()
 	if err != nil {
-		return codeTunnel, fmt.Errorf("隧道通了，但远程端口 %d 不像是浏览器调试端口 / tunnel ok but no browser there: %w", *remotePort, err)
+		return codeTunnel, fmt.Errorf("隧道通了，但远程端口 %d 不像是浏览器调试端口 / Xcode MCP / tunnel ok but nothing usable there: %w", *remotePort, err)
 	}
 
 	rec := &config.Connect{
@@ -831,20 +915,41 @@ func runConnect(args []string, verbose bool) (int, error) {
 	}
 	_ = config.SaveConnect(rec)
 
+	// A remote Mac with Xcode exposes its MCP on xcodePort by default; when
+	// connecting a browser backend, register that too so one connect brings
+	// the browser and Xcode into Claude together.
+	var xcodeRec *config.Connect
+	if *backend != "xcode" && *backend != "playwright-server" {
+		if xb, ok := probeXcodeOverTunnel(sctx, cl, logf); ok {
+			xcodeRec = &config.Connect{
+				Name: xcodeNameFor(*name), Label: *label, Addr: addr,
+				RemotePort: xcodePort, LocalPort: *localPort, Backend: "xcode",
+				OS: "macOS", Browser: xb,
+			}
+			_ = config.SaveConnection(xcodeRec)
+		}
+	}
+
 	exe, err := os.Executable()
 	if err != nil {
 		return codeGeneric, err
 	}
-	type reg struct{ name, backend string }
-	regs := []reg{{*name, *backend}}
+	type reg struct {
+		name, backend string
+		rec           *config.Connect
+	}
+	regs := []reg{{*name, *backend, rec}}
 	if *backend == "both" {
-		regs = []reg{{*name, "devtools"}, {*name + "-pw", "playwright"}}
+		regs = []reg{{*name, "devtools", rec}, {*name + "-pw", "playwright", rec}}
+	}
+	if xcodeRec != nil {
+		regs = append(regs, reg{xcodeRec.Name, "xcode", xcodeRec})
 	}
 	var manual []string
 	registered := make([]string, 0, len(regs))
 	registerErr := error(nil)
 	for _, r := range regs {
-		rc := *rec
+		rc := *r.rec
 		rc.Name = r.name
 		a := mcpArgs(&rc, r.backend, *mcpVersion)
 		if *noRegister {
@@ -862,10 +967,17 @@ func runConnect(args []string, verbose bool) (int, error) {
 	if *jsonOut {
 		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
 			"ok": true, "name": *name, "label": *label, "backend": *backend, "os": osName, "browser": browser,
-			"registered": registered, "client_key": cl.PublicKey(), "manual": manual,
+			"registered": registered, "client_key": cl.PublicKey(), "manual": manual, "xcode": xcodeRec != nil,
 		})
 	} else {
-		fmt.Printf("✓ 已连上远程浏览器   %s   %s\n", browser, osName)
+		if *backend == "xcode" {
+			fmt.Printf("✓ 已连上远程 Xcode   %s   %s（Xcode 要在那台 Mac 上保持打开）\n", browser, osName)
+		} else {
+			fmt.Printf("✓ 已连上远程浏览器   %s   %s\n", browser, osName)
+		}
+		if xcodeRec != nil {
+			fmt.Printf("✓ 远程 Mac 还放行了 %s，一并注册为 %s（Xcode 要在那台 Mac 上保持打开）\n", xcodeRec.Browser, xcodeRec.Name)
+		}
 		if len(registered) > 0 {
 			fmt.Printf("✓ 已注册到 Claude Code   名称 %s   备注 %s\n", strings.Join(registered, "、"), *label)
 		}
@@ -877,12 +989,93 @@ func runConnect(args []string, verbose bool) (int, error) {
 		} else {
 			fmt.Printf("本机身份：本次随机。要让远程 serve --allow 只放行这台机器：rchrome keygen 拿持久身份，再用 rchrome --stable-key connect 重新注册\n")
 		}
-		fmt.Printf("\n新开一个 Claude Code 会话，对它说「用 %s 打开 example.com 并截图」试试。\n", *label)
+		if *backend == "xcode" {
+			fmt.Printf("\n新开一个 Claude Code 会话，对它说「用 %s 列出 Xcode 打开的工程和可用的模拟器」试试。\n", *label)
+		} else {
+			fmt.Printf("\n新开一个 Claude Code 会话，对它说「用 %s 打开 example.com 并截图」试试。\n", *label)
+		}
 	}
 	if registerErr != nil {
 		return codeRegister, registerErr
 	}
 	return codeOK, nil
+}
+
+// xcodeNameFor derives the Xcode MCP name from the browser MCP name:
+// remote-chrome → remote-xcode, office → office-xcode.
+func xcodeNameFor(browserName string) string {
+	if browserName == defaultName || browserName == defaultSafariName {
+		return defaultXcodeName
+	}
+	for _, suf := range []string{"-chrome", "-safari", "-browser"} {
+		if strings.HasSuffix(browserName, suf) {
+			return strings.TrimSuffix(browserName, suf) + "-xcode"
+		}
+	}
+	return browserName + "-xcode"
+}
+
+// probeXcodeOverTunnel dials xcodePort and runs an MCP initialize; ok is
+// false when the port is not exposed or nothing MCP-like answers.
+func probeXcodeOverTunnel(ctx context.Context, cl *tunnel.Client, logf tunnel.Logf) (string, bool) {
+	dctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	conn, err := cl.Dial(dctx, xcodePort)
+	if err != nil {
+		logf("xcode probe: dial %d: %v", xcodePort, err)
+		return "", false
+	}
+	defer conn.Close()
+	desc, err := xcodeProbe(conn)
+	if err != nil {
+		logf("xcode probe: %v", err)
+		return "", false
+	}
+	return desc, true
+}
+
+// xcodeProbe sends an MCP initialize over the connection and describes the
+// Xcode MCP that answers, e.g. "Xcode MCP（xcode-tools 25320）".
+func xcodeProbe(conn net.Conn) (string, error) {
+	name, ver, err := mcpInitProbe(conn)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("Xcode MCP（%s %s）", name, ver), nil
+}
+
+// mcpInitProbe sends an MCP initialize and returns serverInfo name/version.
+func mcpInitProbe(conn net.Conn) (string, string, error) {
+	_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
+	req := `{"jsonrpc":"2.0","id":"rchrome-probe","method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"rchrome","version":"` + version + `"}}}` + "\n"
+	if _, err := io.WriteString(conn, req); err != nil {
+		return "", "", err
+	}
+	line, err := bufio.NewReaderSize(conn, 1<<20).ReadBytes('\n')
+	if err != nil && len(line) == 0 {
+		return "", "", err
+	}
+	var resp struct {
+		Result struct {
+			ServerInfo struct {
+				Name    string `json:"name"`
+				Version string `json:"version"`
+			} `json:"serverInfo"`
+		} `json:"result"`
+		Error *struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(line, &resp); err != nil {
+		return "", "", fmt.Errorf("对端返回了无法解析的内容 / not MCP: %s", strings.TrimSpace(string(line)))
+	}
+	if resp.Error != nil {
+		return "", "", errors.New(resp.Error.Message)
+	}
+	if resp.Result.ServerInfo.Name == "" {
+		return "", "", errors.New("initialize 响应里没有 serverInfo / no serverInfo")
+	}
+	return resp.Result.ServerInfo.Name, resp.Result.ServerInfo.Version, nil
 }
 
 // safariProbe sends an MCP initialize over the connection and reports serverInfo.
@@ -928,7 +1121,7 @@ func runMCP(args []string, verbose bool) (int, error) {
 		fmt.Fprint(fs.Output(), "用法: rchrome mcp [tc地址] [flags]\nClaude Code 调用的 MCP 入口（stdio）：建隧道并托管 chrome-devtools-mcp / playwright-mcp，或直通远程 safaridriver。\n")
 		fs.PrintDefaults()
 	}
-	backend := fs.String("backend", "", "devtools | playwright | safari | playwright-server")
+	backend := fs.String("backend", "", "devtools | playwright | safari | xcode | playwright-server")
 	name := fs.String("name", "", "MCP 名称（工具前缀）")
 	label := fs.String("label", "", "备注名")
 	desc := fs.String("desc", "", "远程描述，如 \"Windows, Chrome/142\"")
@@ -989,6 +1182,9 @@ func runMCP(args []string, verbose bool) (int, error) {
 		if *backend == "safari" {
 			*remotePort = safariPort
 		}
+		if *backend == "xcode" {
+			*remotePort = xcodePort
+		}
 	}
 	if *localPort == 0 {
 		*localPort = defaultPort
@@ -999,6 +1195,9 @@ func runMCP(args []string, verbose bool) (int, error) {
 	ctx, cancel := signalContext()
 	defer cancel()
 	instructions := buildInstructions(*name, *label, *desc)
+	if *backend == "xcode" {
+		instructions = buildXcodeInstructions(*name, *label, *desc)
+	}
 	keyPath := clientKeyPath()
 	cl, err := tunnel.NewClient(addr, keyPath, logf)
 	if err != nil {
@@ -1006,8 +1205,8 @@ func runMCP(args []string, verbose bool) (int, error) {
 	}
 	defer cl.Close()
 
-	if *backend == "safari" {
-		return runMCPSafari(ctx, cl, uint16(*remotePort), instructions, logf)
+	if *backend == "safari" || *backend == "xcode" {
+		return runMCPStdio(ctx, cl, uint16(*remotePort), instructions, logf)
 	}
 
 	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", *localPort))
@@ -1035,7 +1234,10 @@ func runMCP(args []string, verbose bool) (int, error) {
 	return code, err
 }
 
-func runMCPSafari(ctx context.Context, cl *tunnel.Client, remotePort uint16, instructions string, logf tunnel.Logf) (int, error) {
+// runMCPStdio serves a stdio MCP whose server lives on the remote side
+// (safaridriver --mcp, xcrun mcpbridge): no child process here, just this
+// process's stdin/stdout spliced onto one tunnel connection.
+func runMCPStdio(ctx context.Context, cl *tunnel.Client, remotePort uint16, instructions string, logf tunnel.Logf) (int, error) {
 	br := bufio.NewReaderSize(os.Stdin, 1<<20)
 	first, err := br.ReadBytes('\n')
 	if err != nil && len(first) == 0 {
@@ -1059,7 +1261,7 @@ func runMCPSafari(ctx context.Context, cl *tunnel.Client, remotePort uint16, ins
 	defer conn.Close()
 	stdin := io.MultiReader(bytes.NewReader(first), br)
 	if err := mcp.Proxy(stdin, conn, conn, os.Stdout, instructions); err != nil {
-		logf("safari proxy ended: %v", err)
+		logf("stdio proxy ended: %v", err)
 	}
 	return codeOK, nil
 }
@@ -1257,9 +1459,9 @@ func probePorts(addr, keyPath string, logf tunnel.Logf) {
 		flag string
 	}{
 		{defaultPort, "Chrome 调试端口", "（serve 默认放行，--no-chrome 时不放）"},
-		{5037, "adb server", "（远程要带 --tcp 5037）"},
-		{27183, "scrcpy 数据通道", "（远程要带 --tcp 27183）"},
-		{adbDevPortBase, "手机设备直连端口", "（远程要带 --adb）"},
+		{xcodePort, "Xcode MCP", "（远程 Mac 装了 Xcode 26.3+ 就自动放行，--no-xcode 时不放）"},
+		{5037, "adb server", "（远程有 adb 就自动放行，--no-adb 时不放）"},
+		{adbDevPortBase, "手机设备直连端口", "（远程有 adb 就自动放行，--no-adb 时不放）"},
 	}
 	for _, p := range ports {
 		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
